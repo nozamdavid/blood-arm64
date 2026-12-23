@@ -67,6 +67,7 @@ export LD_LIBRARY_PATH="$tools/llvm/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:
 # Clang searches installed toolchain directories before PATH. Keep LTO on
 # the same LLVM version as Blood even on hosts with a system ld.lld.
 export BLOOD_LLVM_BIN="$tools/llvm/usr/lib/llvm-21/bin"
+export BLOOD_WASM_LD="$BLOOD_LLVM_BIN/wasm-ld"
 cat >"$tools/blood/clang" <<'DRIVER'
 #!/bin/sh
 exec "$BLOOD_LLVM_BIN/clang" "-B$BLOOD_LLVM_BIN" "--ld-path=$BLOOD_LLVM_BIN/ld.lld" -Qunused-arguments "$@"

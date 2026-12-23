@@ -1,0 +1,60 @@
+namespace fullsystem
+
+// Called just after IRQ delivery, before the next instruction is charged.
+// Only count entries to a basic block. The direct-mapped counters are hints,
+// never authority to run code. A failed dispatch must make forward progress.
+priv fn jit_ready(mut s: [u64], ram: [u8], mut hot: [u64], pc: u64, budget: u64) -> bool {
+    if (s[PS] & 128) != 0 || s[157] != 0 || (pc & 0xff00000000000003) != 0 { return false }
+    let index = 4 + (((pc >> 2) ^ (pc >> 14)) & 4095) * 2
+    if hot[index] != pc {
+        hot[index] = pc
+        hot[index + 1] = 0
+    }
+    if hot[index + 1] < hot[0] {
+        hot[index + 1] += 1
+        return false
+    }
+    // A block cannot change timer controls or peripheral levels. Do not
+    // cross the next transition of either enabled and unmasked timer.
+    let limit = budget
+    for i in 0..2 {
+        let slot = PHYS + i * 2
+        if (s[slot] & 3) == 1 {
+            let since = s[TIME].wrapping_sub(s[slot + 1])
+            let delta: u64 = 1 << 63
+            let until = if since.to_i64() < 0 { s[slot + 1].wrapping_sub(s[TIME]) } else { delta - since }
+            if until < limit { limit = until }
+        }
+    }
+    let pa = translate(mut s, ram, pc, 2)
+    if pa < RAM || pa - RAM > ram.len() - 4 { return false }
+    hot[1] = pa - RAM
+    hot[2] = limit
+    hot[3] = index + 1
+    true
+}
+
+// Generated loads and stores use the board's stage-1 translation and EL0
+// permissions. On bailout the interpreter reissues the exact instruction.
+// A write through any alias of the active code page must end the block.
+@export("jit_address")
+pub fn jit_address(mut s: [u64], ram: [u8], va: u64, mode: u32, code: u32) -> u32 {
+    let n = (mode & 15).to_u64()
+    let store = (mode >> 4).to_u64()
+    if (va & 4095) + n > 4096 || va > std.u64.MAX - n { return 0xffffffff }
+    let pa = translate(mut s, ram, va, store)
+    if pa < RAM || pa - RAM > ram.len() - n { return 0xffffffff }
+    let offset = (pa - RAM).to_u32()
+    if store != 0 && ((offset ^ code) >> 12) == 0 { return 0xffffffff }
+    offset
+}
+
+@export("jit_run")
+pub fn jit_run(mut s: [u64], mut ram: [u8], budget: u32, mut hot: [u64], phase: u32) -> u32 {
+    if s.len() < 768 || ram.len() != 0x8000000 || hot.len() != 8196 { return 7 }
+    s[174] = 0
+    let c = resume(s)
+    let status = jit_loop(mut c, mut s, mut ram, budget.to_u64(), mut hot, phase.to_u64())
+    save(mut s, c)
+    status
+}

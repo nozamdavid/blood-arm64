@@ -115,7 +115,7 @@ priv fn transfer(mut c: arm64.Cpu, mut s: [u64], mut ram: [u8], w: u32, f: arm64
     if io {
         if n > 8 || split < n { return false }
         if !store {
-            let v = mmio(mut s, pa, n, false, 0)
+            let v = board_mmio(mut s, pa, n, false, 0)
             for i in 0..n { bytes[i] = (v >> (8 * i)).to_u8() }
         }
     } else {
@@ -127,7 +127,7 @@ priv fn transfer(mut c: arm64.Cpu, mut s: [u64], mut ram: [u8], w: u32, f: arm64
     if arm64.execute_word(mut c, w, mut bytes[..n], perms[..n], va) != .Advanced { return false }
     if store {
         if io {
-            let _ = mmio(mut s, pa, n, true, read(bytes, 0, n))
+            let _ = board_mmio(mut s, pa, n, true, read(bytes, 0, n))
         } else {
             for i in 0..n {
                 ram[if i < split { pa - RAM + i } else { next - RAM + (i - split) }] = bytes[i]

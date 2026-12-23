@@ -5,17 +5,12 @@ import { extname, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { serveNetwork } from "../net/server.mjs";
 import { imagePath, verifiedImages } from "./distros.mjs";
 
 const root = fileURLToPath(new URL("../build/browser/blood/", import.meta.url));
 const standalone = fileURLToPath(new URL("../build/browser/board/", import.meta.url));
 const multi = fileURLToPath(new URL("../build/multicore/runtime/", import.meta.url));
-const boardFiles = new Map(["board.wasm", "Image", "board.dtb", "initramfs.cpio", "host.mjs"].map(name => [
-  "/fullsystem/" + name, fileURLToPath(new URL(name === "host.mjs" ? "../fullsystem/" + name : "../build/fullsystem/" + name, import.meta.url))
-]));
-for (const name of ["COPYING", "GPL-2.0", "Linux-syscall-note", "busybox-copyright"]) {
-  boardFiles.set("/fullsystem/notices/" + name, fileURLToPath(new URL("../build/fullsystem/notices/" + name, import.meta.url)));
-}
 const types = { ".wasm": "application/wasm", ".mjs": "text/javascript", ".js": "text/javascript", ".css": "text/css", ".html": "text/html" };
 const mirrors = new Map([["dl-cdn.alpinelinux.org", "/alpine/"], ["deb.debian.org", "/debian/"], ["security.debian.org", "/debian-security/"]]);
 
@@ -63,18 +58,16 @@ export async function makeServer() {
     res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     res.setHeader("X-Content-Type-Options", "nosniff");
     try {
-      if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(req.headers.host ?? "") ||
-          !["GET","HEAD"].includes(req.method)) return res.writeHead(403).end();
+      if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(req.headers.host ?? "")) return res.writeHead(403).end();
+      if (await serveNetwork(req, res)) return;
+      if (!["GET","HEAD"].includes(req.method)) return res.writeHead(403).end();
       const path = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
-      if (path === "/machines.json") {
-        const smp = existsSync(multi + "client.mjs");
-        const board = [...boardFiles.values()].every(file => existsSync(file));
-        return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ distros, smp, board }));
-      }
-      if (boardFiles.has(path)) {
-        const bytes = await readFile(boardFiles.get(path));
-        res.writeHead(200, { "Content-Type": types[extname(path)] ?? "application/octet-stream" });
-        return res.end(bytes);
+      if (path === "/machines.json" || path === "/board/machines.json") {
+        const manifest = existsSync(standalone + "machines.json")
+          ? JSON.parse(await readFile(standalone + "machines.json", "utf8")) : {};
+        if (path === "/machines.json") Object.assign(manifest, {distros, base:true, smp:existsSync(multi + "client.mjs")});
+        manifest.online = process.env.BLOOD_NETWORK === "1";
+        return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(manifest));
       }
       const image = /^\/images\/(alpine|debian)\.erofs$/.exec(path)?.[1];
       if (image && distros[image]) return await disk(req, res, image, distros[image]);
@@ -85,13 +78,13 @@ export async function makeServer() {
         catch { if (!res.headersSent) res.writeHead(502); return res.end(); }
       }
       const prefix = ["/multicore/", "/board/"].find(prefix => path.startsWith(prefix));
-      const base = prefix === "/multicore/" ? multi : prefix === "/board/" ? standalone : root;
+      const base = prefix === "/multicore/" ? multi : prefix === "/board/" || path.startsWith("/fullsystem/") ? standalone : root;
       const name = path.slice(prefix?.length ?? 1) || "index.html";
       const file = resolve(base, name);
       let type = file.startsWith(base + "notices" + sep) ? "text/plain" : types[extname(file)];
       if (base === standalone) {
         if (name === "machines.json") type = "application/json";
-        if (["fullsystem/Image", "fullsystem/board.dtb", "fullsystem/initramfs.cpio"].includes(name)) type = "application/octet-stream";
+        if (name === "fullsystem/Image" || [".gz", ".dtb", ".cpio"].includes(extname(file))) type = "application/octet-stream";
       }
       if (!type || !file.startsWith(base) || path.includes(sep + ".")) throw Error();
       const bytes = await readFile(file);

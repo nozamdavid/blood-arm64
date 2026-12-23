@@ -25,3 +25,9 @@ tools into the checkout and checks the upstream Linux Image on both hosts. The
 last step packages the static browser site. Chromium and the optional
 comparisons requiring an unkernel checkout run separately. Set `JOBS` to
 control kernel build parallelism (default 4).
+
+The board checks also need mkfs.ext4 from e2fsprogs. They exercise the
+native ABI, symbolic board properties, VirtIO reboot and networking, SMP
+snapshot replay, JIT differential checks and the public desktop image.
+Stock vendor kernels, live package mirrors and SSH are separate opt-in
+tests documented in the distribution and network guides.

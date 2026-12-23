@@ -14,16 +14,17 @@ recorded kwemu inventories. Exhaustive ISA equivalence is open.
 | Standalone Linux userspace | [Static musl guests](standalone/README.md), ten hello syscall boundaries matched Unicorn. Eight more ELFs matched kwemu stdout and exit over 276,989,445 Blood retirements. | Test-only syscall handling, no general OS or dynamic linker |
 | Wasm JIT | [1,759 checks](jit/README.md) and 771 independent budget prefixes | Optional 34-slot translator. Load-heavy loops were faster in the batched interpreter. |
 | Native unkernel | [528 direct comparisons](integration/README.md), fault retry and 8,478 lockstep ELF retirements with 6,087 Blood steps and 2,398 kwemu attempts | Hybrid, includes retry attempts |
-| ARM64 Linux | [Blood board](fullsystem/README.md) boots the upstream 6.12 Image on native and Wasm hosts, runs a shell, delivers interrupts and powers off via PSCI. | One CPU, 128 MiB, configured kernel and initramfs. No block or network devices on this board. |
-| Browser distributions | [BusyBox, Alpine and Debian](browser/README.md) run ARM64 programs including dynamic loaders without kwemu. Reboot tests read back data from ext4. | Linux is compiled to Wasm here. Distribution disks are per origin. Guest HTTP is limited to named routes. |
-| SMP and snapshots | [Two CPU workers](multicore/README.md) run a contention test and resume a live shell and files from a snapshot. | Separate unkernel build. Host-dependent scheduling. No external disks or network in this mode. |
+| ARM64 Linux | [Blood board](fullsystem/README.md) runs upstream 6.12 and [stock Alpine and Debian kernels](distros/README.md). | EL1 subset, 128 MiB RAM and selected modules. |
+| Desktop and devices | [Guest framebuffer](distros/desktop.c), [VirtIO queues](fullsystem/virtio.md), [package downloads and SSH](net/README.md) | Simple desktop, persistent home, restricted network. |
+| SMP and snapshots | [Native/Wasm replay](fullsystem/smp-test.mjs) and [browser disk snapshots](browser/README.md) | Interleaved execution on two virtual CPUs. Active network connections are external. |
+| Full-system JIT | [EL0 block compiler](jit/BOARD.md) with invalidation and interpreter fallback | Optional, single CPU only. |
 | Memory and events | [Symbolic checks](verification/README.md) cover mapping bounds, permission indexing and byte routing. [ABI tests](linuxcpu/test.mjs) exercise faults and retries. | The solver checks a handwritten model. Successful page translations are assumed for byte routing. |
 | CI and performance | [Local bootstrap](ci/README.md) and [native comparisons](bench/run.sh) run from the project root. | Performance depends on the processor, compiler and guest workload. |
 
 ## Further work
 
-Extend the privileged board's device support to cover a writable block
-device and additional kernel configurations. Track unsupported instructions
-and architectural features independently of successful Linux boots. Expand
-verification to the page-table walk, exception entry and return, and
-exclusive-monitor invalidation across CPUs.
+Track unsupported instructions and architectural features independently of
+successful Linux boots. Expand [symbolic verification](verification/README.md)
+beyond descriptor arithmetic and exception state to TLB lifetimes and
+exclusive-monitor invalidation across CPUs. Test more kernel configurations,
+multicore workloads and graphical programs.

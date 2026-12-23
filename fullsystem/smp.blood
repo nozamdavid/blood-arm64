@@ -1,0 +1,110 @@
+namespace fullsystem
+
+// The active CPU occupies the ordinary board slots. Switch only banked state,
+// leaving the distributor, RAM, serial, wall clock and device extension shared.
+// Always restore the CPU 0 view before returning through the host ABI.
+priv const PEER: u64 = 1024
+priv const CPUS: u64 = 1792
+priv const CURRENT: u64 = 1793
+priv const ONLINE: u64 = 1794
+priv const TURN: u64 = 1795
+priv const ASLEEP: u64 = 1796
+priv const LEFT: u64 = 1798
+priv const STATS: u64 = 1800
+priv const QUANTUM: u64 = 1024
+
+priv fn smp(s: [u64]) -> bool { s.len() >= 1856 && s[CPUS] == 2 }
+priv fn core(s: [u64]) -> u64 { if smp(s) { s[CURRENT] } else { 0 } }
+
+priv fn exchange(mut s: [u64], i: u64, mask: u64) {
+    let changed = (s[i] ^ s[PEER + i]) & mask
+    s[i] ^= changed
+    s[PEER + i] ^= changed
+}
+
+priv fn switch_core(mut s: [u64]) {
+    for i in 0..106 { exchange(mut s, i, std.u64.MAX) }
+    for i in 110..136 { exchange(mut s, i, std.u64.MAX) }
+    for i in 137..153 { exchange(mut s, i, std.u64.MAX) }
+    exchange(mut s, 170, std.u64.MAX)
+    exchange(mut s, GICC_CTLR, std.u64.MAX)
+    exchange(mut s, GICC_PMR, std.u64.MAX)
+    for i in ENABLED..(ACTIVE + 1) { exchange(mut s, i, 0xffffffff) }
+    exchange(mut s, CONFIG + 1, std.u64.MAX)
+    for i in PRIORITY..(PRIORITY + 8) { exchange(mut s, i, std.u64.MAX) }
+    for i in 234..256 { exchange(mut s, i, std.u64.MAX) }
+    s[CURRENT] ^= 1
+    // Treat all inter-core handoffs as a full translation invalidation.
+    flush(mut s)
+}
+
+priv fn cpu_on(mut s: [u64], target: u64, entry: u64, context: u64) -> u64 {
+    if !smp(s) || target > 1 { return (-2i64).to_u64() }
+    if target == 0 || s[ONLINE] != 0 { return (-4i64).to_u64() }
+    if entry < RAM || entry >= RAM + 0x8000000 || (entry & 3) != 0 { return (-9i64).to_u64() }
+    s[PEER] = context
+    s[PEER + 32] = entry
+    s[PEER + PS] = 0x3c5
+    s[ONLINE] = 1
+    0
+}
+
+priv fn schedule(mut s: [u64], mut ram: [u8], budget: u64) -> u32 {
+    let left = budget
+    let blocked: u64 = 0
+    let skip = FREQ / 100
+    while left != 0 {
+        if s[175] != 0 { return 9 }
+        let id = s[TURN]
+        if id != s[CURRENT] { switch_core(mut s) }
+        tick_timers(mut s)
+        if pending(s) { s[ASLEEP + id] = 0 }
+        if s[ASLEEP + id] != 0 {
+            blocked += 1
+            let delta = until_timer(s)
+            if delta < skip { skip = delta }
+            if blocked == 1 + s[ONLINE] {
+                // A masked timer exactly at its compare must not stall time.
+                if skip == 0 { skip = 1 }
+                s[TIME] += skip
+                blocked = 0
+                // WFI can complete spuriously. Bound host work even if both
+                // CPUs have disabled all wake sources.
+                if skip == FREQ / 100 { s[ASLEEP + id] = 0 }
+                if s[173] != 0 {
+                    s[174] = skip
+                    return 8
+                }
+                skip = FREQ / 100
+            }
+            s[TURN] = id ^ s[ONLINE]
+            continue
+        }
+        blocked = 0
+        skip = FREQ / 100
+        if s[LEFT] == 0 { s[LEFT] = QUANTUM }
+        let count = if left < s[LEFT] { left } else { s[LEFT] }
+        let cycles = s[106]
+        let user_before = s[156]
+        let irq_before = s[155]
+        let svc_before = s[153]
+        let c = resume(s)
+        let status = loop_cpu(mut c, mut s, mut ram, count)
+        save(mut s, c)
+        let elapsed = s[106] - cycles
+        let stats = STATS + id * 4
+        s[stats] += elapsed
+        s[stats + 1] += s[156] - user_before
+        s[stats + 2] += s[155] - irq_before
+        s[stats + 3] += s[153] - svc_before
+        left -= elapsed
+        s[LEFT] -= elapsed
+        if status == 10 {
+            s[ASLEEP + id] = 1
+            s[LEFT] = 0
+        }
+        if s[LEFT] == 0 { s[TURN] = id ^ s[ONLINE] }
+        if status != 0 && status != 10 { return status }
+    }
+    0
+}

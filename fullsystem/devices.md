@@ -1,12 +1,13 @@
-# Single-CPU board devices
+# Board devices
 
 [The MMIO implementation](devices.blood) supplies the console and interrupt
-controller described in [the device tree](board.dts). All device state is
-part of the board's slot array. No external device library is required.
+controller described in [the device tree](board.dts). The console, interrupt
+controller and timer state live in the board's slot array. [Virtio](virtio.md) adds optional host-backed
+storage and Ethernet.
 
 | Component | Physical address | Behavior |
 | --- | --- | --- |
-| GICv2 distributor | `0x08000000` | 64 IDs, two enable/pending/active banks, per-ID priorities, CPU 0 targets, local SGIs |
+| GICv2 distributor | `0x08000000` | 64 IDs, two enable/pending/active banks, per-ID priorities, per-CPU targets and SGIs |
 | GICv2 CPU interface | `0x08010000` | Enable, priority mask, highest pending ID, acknowledge, EOI and separate deactivation |
 | PL011 | `0x09000000` | PrimeCell ID, control and baud registers, polled and interrupt-driven byte I/O, SPI 1 (ID 33) |
 
@@ -22,13 +23,15 @@ Reading the data register consumes it. A store to the data register puts
 the transmitted byte plus one into slot 172. The host drains and clears it
 before resuming. Zero in either slot means empty, so NUL is representable.
 The receive interrupt remains asserted until the guest reads the byte.
-The transmitter is immediately ready again. Slots 180–232 hold device
+The transmitter is immediately ready again. Slots 180–235 hold device
 register state and should initially be zero.
 
 This is a functional subset for the Linux timer and console drivers.
-There is no SMP routing, interrupt security grouping, nested interrupt
-priority stack, or edge detector for external sources. Serial timing,
-flow control, DMA, error injection and FIFO thresholds are omitted.
+[SMP](SMP.md) banks the CPU interface and IDs 0–31, routes SPIs by target
+mask and reports the sending CPU for SGIs. The implementation omits
+interrupt security grouping, a nested interrupt priority stack and edge
+detection for external interrupts. The PL011 model omits serial timing,
+flow control, DMA, error injection and FIFO thresholds.
 The modem lines appear asserted. Unimplemented registers read as zero
 and ignore writes.
 

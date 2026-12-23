@@ -1,10 +1,13 @@
 # AArch64 Linux on Blood
 
-This board boots the raw upstream **Linux 6.12 arm64 Image** to a BusyBox
-shell on the PL011 serial port. Blood interprets kernel code at EL1 and user
-programs at EL0. Linux handles the syscalls, processes, filesystem and page
-faults. The board uses neither kwemu nor QEMU. The [Wasm host](host.mjs)
-requires a module with zero imports.
+Blood interprets AArch64 Linux kernel code at EL1 and user programs at
+EL0 on native and WebAssembly hosts. Linux handles the syscalls, processes,
+filesystem and page faults. The default build boots a raw upstream Linux
+6.12 Image to a BusyBox shell on PL011. It also supports [two CPUs and
+snapshots](SMP.md), [Virtio block and Ethernet](virtio.md) and
+[stock distribution kernels](#stock-distribution-kernels). The
+[Wasm board](host.mjs) requires zero imports. Neither host requires kwemu
+or QEMU.
 
 ## Build and run
 
@@ -28,8 +31,8 @@ python3 fullsystem/boot.py
 ```
 
 Wait for `blood-arm64 # `. Try `uname -a`, `cat /proc/interrupts` and
-`poweroff -f`. Ctrl-] exits the native terminal. Changes in the guest are
-lost at shutdown. With piped input the [native host](boot.py) sends one
+`poweroff -f`. Ctrl-] exits the native terminal. By default the root filesystem
+is volatile. With piped input the [native host](boot.py) sends one
 command per prompt. It stops at EOF or at a 600 million iteration guard,
 adjustable with `LIMIT`. Example for a noninteractive run
 
@@ -69,23 +72,60 @@ blood-arm64 # poweroff -f
 reboot: Power down
 ```
 
-## Time to the shell
+## Additional board checks
 
-After building the board, run `node fullsystem/benchmark.mjs` from the
-repository root. The [benchmark](benchmark.mjs) compiles the current board
-twice, using the arm64 package at `693c06d` and the working copy. Override
-the original revision with `BENCH_BASELINE`. Both versions boot identical
-kernel, initramfs and device tree bytes. The harness checks the real prompt
-and clean shutdown on every run.
+After building the board, these commands exercise both CPU counts, snapshot
+replay between hosts, a persistent ext4 disk and an Ethernet frame exchange.
+The Virtio checks use `mkfs.ext4` from e2fsprogs.
 
-The timer starts just before the first CPU step and ends at the first
-250,000-iteration slice that prints the prompt. It excludes compilation,
-asset loading, allocation and shutdown. Idle time advances in the guest
-without waiting for a browser timer. After a warm-up for each build, five
-samples per build alternate execution order. On a Ryzen 9 9950X3D with
-Node 24.23.0, median elapsed time was 1,161 ms with the baseline and 1,027 ms
-with the optimized interpreter. These are local measurements and can vary
-with host load.
+```sh
+fullsystem/smp-build.sh
+node fullsystem/smp-test.mjs
+node fullsystem/virtio-test.mjs --boot
+node fullsystem/virtio-test.mjs --boot --smp
+```
+
+See [SMP and snapshots](SMP.md) for a native shell example and the limits
+of deterministic replay. The [boot benchmark](benchmark.mjs) compares
+two interpreter revisions with the same Linux and BusyBox bytes. Run
+`node fullsystem/benchmark.mjs` with the `interpreter-baseline` Git ref
+available, or set `BENCH_BASELINE` to a compatible local revision.
+It measures time from the first CPU step through the 250,000-iteration
+slice containing the prompt, excluding compilation, loading and shutdown.
+
+## Stock distribution kernels
+
+[The distribution build](../distros/vendor.sh) extracts the packaged arm64
+kernels and matching modules. It uses a custom [initramfs entry point](../distros/init)
+to load drivers and open a root shell. The kernel binaries are unpatched.
+The Alpine package uses an EFI zboot wrapper whose gzip payload is extracted
+before boot. The Debian initramfs uses zstd compression to fit the 128 MiB
+board. Install `zstd` and `mkfs.ext4` in addition to the board prerequisites.
+
+```sh
+distros/vendor.sh alpine debian
+node fullsystem/vendor-test.mjs
+printf 'uname -r\nid -u\npoweroff -f\n' | distros/run.sh alpine-vendor
+printf 'uname -r\nid -u\npoweroff -f\n' | distros/run.sh debian-vendor
+```
+
+[The Wasm test](vendor-test.mjs) defaults to `build/fullsystem/board.wasm`.
+Set `BOARD_WASM` to try another build or pass `alpine` or `debian` as a
+positional argument to test one distribution. It checks the kernel banner,
+EL1 boot, `uname -r`, architecture, root UID, distribution ID, Virtio MAC,
+ext4 mount, write, sync, read and poweroff. It uses an offline Ethernet
+backend and a temporary disk. The native CLI provides serial I/O and RAM
+without external disk or network backends.
+
+| Distribution | Observed kernel release | Tested hosts |
+| --- | --- | --- |
+| Alpine 3.22.8 | `6.12.123-0-virt` | Native and Wasm |
+| Debian 12 | `6.1.0-50-cloud-arm64` | Native and Wasm |
+
+The Debian kernel reports that it cannot reserve a 64 MiB contiguous
+memory area on this board. It still reaches the shell. The vendor checks
+use one CPU and a custom initramfs. They do not exercise a distribution's
+normal bootloader, init system or login manager.
 
 ## Reproduction and licensing
 
@@ -126,39 +166,46 @@ mkdir -p build/fullsystem/tools
   Generated binaries are local artifacts. Anyone redistributing them must
   account for the applicable licenses and corresponding source requirements.
 
-Here, two successive builds produced the same hashes for the kernel image,
-configuration, DTB and initramfs. The Image SHA-256 was
-`58b59370b9b94bf0297b5baca7a8e47e03d08d29201220fad48a74c3d49f20b4`.
-Two clean builds with the [CI toolchain](../ci/README.md) both yielded
-`7eaf5af03f1b5d0f3332cccb5fa7b9b2f876e1cf6672f7eb19e2a53e62463a43`.
-The two LLVM packages use different build strings in the kernel banner,
-even though both report 21.1.8.
+Use the generated SHA256SUMS to check artifacts from the same build.
+Compiler build strings, kernel configuration and initramfs changes can
+alter the resulting hashes.
 
 ## Board interface
 
-The guest has one AArch64 CPU and 128 MiB of RAM starting at physical
-address 0x40000000. Boot starts at 0x40200000 in masked EL1h with the
-MMU off, X0 pointing to the DTB at 0x47000000, and X1–X3 zero.
-The initramfs starts at 0x46000000. The [device guide](devices.md)
-describes the GICv2, generic timers and PL011.
+The guest has one or two AArch64 CPUs and 128 MiB of RAM at 0x40000000.
+CPU 0 starts at 0x40200000 in masked EL1h with the MMU off, X0 pointing
+to the DTB at 0x47000000 and X1–X3 zero. The default initramfs starts at
+0x46000000. Distribution profiles use 0x43800000. The [desktop DTB](desktop.dtsi)
+reserves the final 8 MiB at 0x47800000 and describes a 1024×768 framebuffer.
+See the [device guide](devices.md) for the GICv2, generic timers and PL011.
 
-The [Blood entry point](run.blood) takes a mutable array of 768 u64 slots,
-a mutable 128 MiB RAM slice and a u32 budget. Use the generated header for
-FFI lengths and native thread registration. Keep both buffers alive and
-disjoint. The slots are internal board state, including the translation
-cache and exclusive monitor. Host slice boundaries preserve this state.
+The [Blood entry point](run.blood) takes mutable u64 slots, a mutable
+128 MiB RAM slice and a u32 budget. Use the generated header for FFI
+lengths and native thread registration. Keep both buffers alive and disjoint.
+Use 768 slots for the basic board, 1,024 for one CPU with Virtio or 1,856
+with slot 1,792 set to 2 for SMP. Slot 175 requests synchronous host device
+service with exit status 9. Slot 176 carries additional interrupt levels.
+The remaining slots include the CPU registers, translation cache, exclusive
+monitor and device state. Preserve them between calls.
 
 The JS factory `await createBoard({wasm, image, dtb, initramfs})` accepts
-Uint8Array or ArrayBuffer inputs. Call `input(stringOrBytes)` to queue serial
-input. Call `run(budget, yieldOnIdle)` repeatedly to receive new output,
-`poweredOff`, `waitMs` and cumulative `cycles`, `userCycles`, `irqs` and
-`syscalls`. The two cycle counts are interpreter loop iterations including
-fault attempts. They do not measure retired instructions or real hardware
-cycles. The counter runs at a synthetic 50 MHz with one tick per iteration.
-WFI can advance time to the next enabled timer, up to 10 ms. With
-`yieldOnIdle=true` the loop also returns a suggested delay in milliseconds.
-The caller can wake early for input. This avoids an OS clock dependency.
-The serial input schedule can change interrupt counts across hosts.
+Uint8Array or ArrayBuffer inputs. It exposes live `state` and `ram` views.
+Use a matching DTB when setting `cpus: 2` or `initrdOffsetMiB: 56` (default
+96). The loader checks the kernel file and declared Image size against
+the initramfs start, limits the initramfs to the space before the DTB
+and allows 2 MiB for the DTB. It trusts the addresses encoded in the DTB.
+Optional `devices` provide `attach(state, ram)` and `service(state, ram)`.
+The host calls service at the start of each active run and on status 9.
+An optional `createRunner(exports)` can replace the single-CPU Wasm runner.
+
+Call `input(stringOrBytes)` to queue serial input and `run(budget, yieldOnIdle)`
+to receive `output`, `poweredOff`, `waitMs`, cumulative `cycles`, `userCycles`,
+`irqs`, `syscalls` and a `perCpu` array with the same counters. Cycle counts
+measure interpreter iterations, including fault attempts. The synthetic
+50 MHz counter advances once per iteration. WFI can advance time to the
+next enabled timer, up to 10 ms. With `yieldOnIdle=true` the loop also
+returns a suggested delay in milliseconds. The caller can wake early for
+input. Serial input scheduling can change interrupt counts across hosts.
 
 ## Verification and limits
 
@@ -170,6 +217,9 @@ The serial input schedule can change interrupt counts across hosts.
   the access-flag or permission fault code against a separate calculation.
   The proof is specific to those inputs. It does not cover arbitrary tables,
   the translation cache, guest programs, or Linux boot.
+- [The SGI model](smp_tests.blood) checks the recipients and source IDs
+  for 384 single-interrupt cases. [SMP.md](SMP.md) details the finite
+  model and the separate Linux and snapshot integration tests.
 - Direct tests check block and page translations, split stores and retry,
   TBI0, TLBI, [SVC and ERET, stack switching, privilege violations, IRQ
   masking and timer compare](privilege_tests.blood), and [device state](devices_tests.blood).
@@ -179,12 +229,15 @@ The serial input schedule can change interrupt counts across hosts.
   and kernel configuration. The MMU targets a 4 KiB granule, up to 48-bit
   VAs, 1 GiB and 2 MiB blocks, and 4 KiB pages. It conservatively flushes
   local translations on TTBR, SCTLR and TCR writes and supported TLBI forms.
-  Cache maintenance assumes coherent single-CPU RAM. Device memory types,
+  Cache maintenance assumes coherent RAM. Device memory types,
   all architectural trap controls, debug registers and fault syndromes are
   only partially modeled. The guest may report a missing cache hierarchy.
   Unknown EL1 words stop execution. Unsupported EL0 words normally take
   an undefined-instruction exception.
-- No EL2/EL3 execution, stage 2, SMP, storage, network or firmware stack
-  is supplied. Minimal PSCI via HVC reports version 0.2 and handles shutdown
-  and reset by stopping. This test kernel disables mitigations and boots a
-  root shell on a volatile filesystem. Use trusted test assets only.
+- [Debug register tests](vendor_tests.blood) check independent per-CPU
+  storage for six breakpoint and four watchpoint pairs and the 32-bit
+  CONTEXTIDR_EL1. Hardware breakpoint and watchpoint exceptions are absent.
+- EL2/EL3 execution, stage 2 and a full firmware stack are outside this
+  board. Minimal PSCI via HVC reports version 0.2, starts the secondary
+  CPU and stops on shutdown or reset. The test command line disables
+  mitigations and boots a root shell. Use trusted assets and snapshots.

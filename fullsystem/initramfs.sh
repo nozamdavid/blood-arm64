@@ -25,6 +25,7 @@ dir /etc 0755 0 0
 dir /proc 0555 0 0
 dir /root 0700 0 0
 dir /sys 0555 0 0
+dir /data 0755 0 0
 dir /tmp 01777 0 0
 nod /dev/console 0600 0 0 c 5 1
 nod /dev/null 0666 0 0 c 1 3
@@ -36,7 +37,7 @@ file /bin/busybox pkg/bin/busybox 0755 0 0
 file /etc/busybox-copyright pkg/usr/share/doc/busybox-static/copyright 0644 0 0
 LIST
 for applet in sh ash awk cat chmod cmp cp cut date dd df dmesg echo env free grep gzip \
-    head hostname id kill ln ls mkdir mount mv poweroff printf ps pwd reboot rm sed seq \
+    head hostname id ifconfig ip ping route wget kill ln ls mkdir mount mv poweroff printf ps pwd reboot rm sed seq \
     sha256sum sleep sort stty sync tail tar touch tr tty umount uname uptime wc whoami yes; do
     echo "slink /bin/$applet busybox 0777 0 0" >>manifest
 done

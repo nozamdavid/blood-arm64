@@ -1,0 +1,55 @@
+namespace fullsystem
+
+// EC 0x18 reports the original system operands. exception() sets ESR.IL.
+priv fn system_access_trap(mut c: arm64.Cpu, mut s: [u64], w: u32) {
+    let iss = (((w >> 19) & 3) << 20) | (((w >> 5) & 7) << 17) |
+        (((w >> 16) & 7) << 14) | (((w >> 12) & 15) << 10) |
+        ((w & 31) << 5) | (((w >> 8) & 15) << 1) | ((w >> 21) & 1)
+    exception(mut c, mut s, (0x18 << 26) | iss.to_u64(), false)
+}
+
+priv fn extended_user_system(mut c: arm64.Cpu, mut s: [u64], w: u32) -> bool {
+    let op = w & 0xffffffe0
+    let read = (w & 0x200000) != 0
+    let dze = (s[SCTLR] & (1 << 14)) != 0
+    let permitted = match op {
+        0xd53be000 => (s[CNTKCTL] & 3) != 0, // CNTFRQ_EL0
+        0xd53be020 => (s[CNTKCTL] & 1) != 0, // CNTPCT_EL0
+        0xd53be040 => (s[CNTKCTL] & 2) != 0, // CNTVCT_EL0
+        0xd53be200 | 0xd53be220 | 0xd53be240 |
+        0xd51be200 | 0xd51be220 | 0xd51be240 => (s[CNTKCTL] & (1 << 9)) != 0,
+        0xd53be300 | 0xd53be320 | 0xd53be340 |
+        0xd51be300 | 0xd51be320 | 0xd51be340 => (s[CNTKCTL] & (1 << 8)) != 0,
+        0xd53b0020 => (s[SCTLR] & (1 << 15)) != 0, // CTR_EL0
+        0xd53b00e0 => true, // DCZID_EL0
+        0xd50b7420 => dze,
+        0xd50b7520 | 0xd50b7a20 | 0xd50b7b20 | 0xd50b7e20 => (s[SCTLR] & (1 << 26)) != 0,
+        _ => return false,
+    }
+    if !permitted {
+        system_access_trap(mut c, mut s, w)
+        return true
+    }
+    // Allowed cache instructions continue through the existing cache/transfer path.
+    if (w & 0xfff80000) == 0xd5080000 { return false }
+    let sysreg = op & 0xffdfffe0
+    let rt = (w & 31).to_u64()
+    if read {
+        let .Some(value) = read_sys(s, sysreg) else { return false }
+        let dzp: u64 = if op == 0xd53b00e0 && !dze { 16 } else { 0 }
+        if rt != 31 { c.x[rt] = value | dzp }
+    } else {
+        let value = if rt == 31 { 0 } else { c.x[rt] }
+        if !write_sys(mut s, sysreg, value) { return false }
+    }
+    c.pc = c.pc.wrapping_add(4)
+    true
+}
+
+// Set/way operations complete immediately in the coherent board model.
+priv fn extended_el1_cache(w: u32) -> bool {
+    match w & 0xffffffe0 {
+        0xd5087640 | 0xd5087a40 | 0xd5087e40 => true, // DC ISW, CSW, CISW
+        _ => false,
+    }
+}

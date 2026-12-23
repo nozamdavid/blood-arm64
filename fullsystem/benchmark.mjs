@@ -8,7 +8,7 @@ import { createBoard } from "./host.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 process.chdir(root);
-const revision = process.env.BENCH_BASELINE ?? "693c06d";
+const revision = process.env.BENCH_BASELINE ?? "interpreter-baseline";
 const load = name => readFileSync(join("build/fullsystem", name));
 const assets = { image: load("Image"), dtb: load("board.dtb"), initramfs: load("initramfs.cpio") };
 const env = { ...process.env, PATH: [root + ".toolchain", root + ".toolchain/lld/usr/lib/llvm-21/bin", process.env.PATH].join(":") };

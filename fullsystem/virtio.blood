@@ -1,0 +1,99 @@
+namespace fullsystem
+
+// Two virtio-mmio v2 pages. See virtio.mjs for the matching DMA layout.
+// Each device has 128 slots. ID and capacity/MAC survive a device reset.
+priv const VIRT_BLK: u64 = 768
+priv const VIRT_NET: u64 = 896
+
+priv fn board_mmio(mut s: [u64], pa: u64, n: u64, store: bool, value: u64) -> u64 {
+    if pa < 0x0a000000 || pa >= 0x0a002000 {
+        return mmio(mut s, pa, n, store, value)
+    }
+    let off = pa & 4095
+    let dev = if pa < 0x0a001000 { VIRT_BLK } else { VIRT_NET }
+    if off == 0 && n == 4 && !store { return 0x74726976 }
+    if off == 4 && n == 4 && !store { return 2 }
+    if s.len() < 1024 || s[dev] == 0 { return 0 }
+    let net = dev == VIRT_NET
+    if off >= 0x100 {
+        if store || (n != 1 && n != 2 && n != 4 && n != 8) || (off & (n - 1)) != 0 { return 0 }
+        let config = if off < 0x108 { s[dev + 1] }
+            else if !net && off < 0x110 { 126 << 32 } // seg_max
+            else { 0 }
+        let mask: u64 = if n == 8 { std.u64.MAX } else { (1 << (n * 8)) - 1 }
+        return (config >> (8 * (off & 7))) & mask
+    }
+    if n != 4 { return 0 }
+    let irq: u64 = if net { 1 << 35 } else { 1 << 34 }
+    let features: u64 = if net { 32 } else { 4 } // MAC or SEG_MAX
+    let count: u64 = if net { 2 } else { 1 }
+    let sel = s[dev + 8]
+    let status = s[dev + 2]
+    let v = value & 0xffffffff
+    if store {
+        match off {
+            0x14 => s[dev + 4] = v,
+            0x24 => s[dev + 5] = v,
+            0x20 => {
+                if (status & 8) == 0 && s[dev + 5] < 2 { s[dev + 6 + s[dev + 5]] = v }
+            },
+            0x30 => s[dev + 8] = v,
+            0x50 => {
+                if status == 15 && v < count && s[dev + 17 + 8 * v] == 1 { s[175] = 1 }
+            },
+            0x64 => {
+                s[dev + 3] &= ~v
+                if s[dev + 3] == 0 { s[176] &= ~irq }
+            },
+            0x70 => {
+                if v == 0 {
+                    for i in 2..32 { s[dev + i] = 0 }
+                    s[176] &= ~irq
+                } else {
+                    let next = status | (v & 143)
+                    // FEATURES_OK requires VERSION_1 and only advertised bits.
+                    if s[dev + 7] != 1 || (s[dev + 6] & ~features) != 0 || (next & 3) != 3 {
+                        next &= ~8
+                    }
+                    if (next & 8) == 0 { next &= ~4 }
+                    s[dev + 2] = next
+                }
+            },
+            _ => (),
+        }
+    } else {
+        match off {
+            8 => return s[dev],
+            12 => return 0x444f4c42, // BLOD
+            0x10 => return match s[dev + 4] { 0 => features, 1 => 1, _ => 0 },
+            0x60 => return s[dev + 3],
+            0x70 => return status,
+            0xb0 | 0xb4 => return 0xffffffff, // no shared memory regions
+            _ => (),
+        }
+    }
+    if sel >= count { return 0 }
+    let q = dev + 16 + 8 * sel
+    if !store {
+        return match off { 0x34 => 128, 0x44 => s[q + 1], _ => 0 }
+    }
+    if off == 0x44 {
+        if v == 0 {
+            s[q + 1] = 0
+            s[q + 5] = 0
+        } else if v == 1 && s[q] > 0 && s[q] <= 128 && (s[q] & (s[q] - 1)) == 0 {
+            s[q + 1] = 1
+        }
+    } else if s[q + 1] == 0 {
+        match off {
+            0x38 => s[q] = v,
+            0x80 | 0x84 | 0x90 | 0x94 | 0xa0 | 0xa4 => {
+                let slot = q + 2 + (off - 0x80) / 16
+                let shift = (off & 4) * 8
+                s[slot] = (s[slot] & ~(0xffffffff << shift)) | (v << shift)
+            },
+            _ => (),
+        }
+    }
+    0
+}

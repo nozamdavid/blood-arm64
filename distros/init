@@ -1,0 +1,63 @@
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root TERM=vt100 PS1='blood-arm64 # ' LC_ALL=C
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+busybox mount -t devtmpfs devtmpfs /dev
+exec </dev/ttyAMA0 >/dev/ttyAMA0 2>&1
+busybox stty rows 24 cols 80
+busybox mkdir -p /dev/pts /dev/shm /run /data
+busybox mount -t devpts -o mode=620,gid=5 devpts /dev/pts
+busybox hostname blood-arm64
+if [ -d /drivers ]; then
+    for module in /drivers/*.ko; do busybox insmod "$module"; done
+fi
+epoch=1797552000
+if [ -r /proc/device-tree/chosen/boot-time ]; then
+    stamp=$(busybox tr -d '\000' </proc/device-tree/chosen/boot-time)
+    if [ "$stamp" != 1700000000 ]; then epoch=$stamp; fi
+fi
+busybox date -s "@$epoch" >/dev/null
+if [ -b /dev/vda ] && busybox mount -t ext4 /dev/vda /data; then
+    busybox mkdir -p -m 700 /data/root
+    busybox mount --bind /data/root /root && echo 'Persistent home on /dev/vda'
+fi
+busybox ip link set lo up
+if [ -e /sys/class/net/eth0 ]; then
+    busybox ip link set eth0 up
+    busybox ip addr add 10.0.2.15/24 dev eth0
+    busybox ip route add default via 10.0.2.2
+    echo 'nameserver 10.0.2.3' >/etc/resolv.conf
+    if [ -x /usr/local/bin/start-ssh ] && [ -s /root/.ssh/authorized_keys ]; then start-ssh; fi
+fi
+cd /root
+. /etc/os-release
+export NAME VERSION_ID
+echo "Blood $NAME ready"
+if [ -x /usr/local/bin/desktop ] && [ -c /dev/fb0 ]; then
+    busybox mkdir -p Documents Downloads
+    if [ ! -e Welcome.txt ]; then
+        echo "Welcome to $NAME.
+
+Ctrl+L opens Applications.
+Ctrl+T focuses the shell.
+Ctrl+F refreshes Files.
+
+Use arrows and Enter to open
+a directory or preview text.
+Backspace goes up a level.
+Press h for your home.
+Press n for a new folder.
+Dot toggles hidden files.
+
+Type poweroff -f in Terminal
+to shut down." >Welcome.txt
+    fi
+    /usr/local/bin/desktop
+    busybox stty sane
+fi
+while true; do
+    busybox setsid -c /bin/sh -i
+    busybox sync
+    busybox poweroff -f
+done

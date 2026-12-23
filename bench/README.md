@@ -14,7 +14,7 @@ The unkernel checkout must contain a406e9d and is only read with
 `git archive`. Everything is built under `build/bench/`. Needed: the Blood
 toolchain in `.toolchain/`, Zig 0.16.0, Clang 21 with ld.lld, wasm-ld and
 llvm-objcopy, Python 3 and Node 24. `BENCH_TARGETS=native` or `wasm` runs one
-half. `BENCH_BASELINE` picks the "before" revision (693c06d).
+half. `BENCH_BASELINE` picks the "before" revision (interpreter-baseline).
 
 ## Engines
 
@@ -85,7 +85,7 @@ in wasm, so read the medians.
 
 Behind the browser adapter the gain is much smaller: 26.6 to 29.4 MIPS
 (1.11 times) with the adapter at 538f178, and 28.4 to 31.0 (1.09 times) with
-the adapter at 693c06d. Memory-heavy kernels stay near 10 MIPS. The adapter
+the adapter at interpreter-baseline. Memory-heavy kernels stay near 10 MIPS. The adapter
 first executes each load or store against an empty window, then copies bytes
 through one host call each and executes it again. That path, not the CPU,
 limits memory throughput in the browser.
@@ -127,7 +127,7 @@ from 141,880 to 149,496.
 
 - [transfer_width_tests.blood](../arm64/transfer_width_tests.blood) covers
   widths 1, 2, 4, 8 and 16 with each byte denied in turn.
-- `tests/check.sh /path/to/unkernel` passed on baseline 693c06d plus these CPU
+- `tests/check.sh /path/to/unkernel` passed on baseline interpreter-baseline plus these CPU
   changes, including the 19,518-word kwemu inventory with no differing or
   unsupported word.
 

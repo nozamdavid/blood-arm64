@@ -1,4 +1,4 @@
-# Symbolic memory verification
+# Memory and board verification
 
 Run the solver and Blood tests from the repository root.
 
@@ -65,3 +65,44 @@ The source checks link the model to the inspected arithmetic and control-flow
 fragments. They are textual checks, with Blood semantics and their translation
 into bitvectors in the trusted base alongside Z3. The Blood tests cover concrete
 execution, including checked arithmetic and retirement, at the stated boundary.
+
+## Full-system board
+
+```sh
+mkdir -p build/verification-board
+blood build fullsystem --emit cdylib -o build/verification-board/board.so
+python3 verification/check_board.py build/verification-board/board.so
+uv run --with z3-solver==4.16.0.0 python verification/prove_board.py
+```
+
+The native tests execute guest instructions through the exported `board_run`
+ABI. They make synthetic 4 KiB stage-1 tables for TTBR0 and TTBR1 at every
+supported address size. They check instruction translation faults at each
+level, including ESR, FAR, ELR and the EL0, EL1t and EL1h vector addresses.
+They exercise the final descriptor that fits in physical RAM and reject a table
+just past it. A two-page STP faults on its second page without writing either
+element or updating its base. The handler invalidates translations and returns
+with ERET, after which the same instruction retires against the repaired mapping.
+
+The board now uses CNTKCTL_EL1 to gate the EL0 counters, frequency and both timer
+banks. SCTLR_EL1 controls the EL0 CTR_EL0 read and the modeled cache-maintenance
+instructions, and DCZID_EL0 reports whether EL0 can execute DC ZVA. A denied
+access takes a synchronous exception with EC 0x18 and the encoded system
+operands. Permitted cache operations follow the existing coherent board path.
+EL1 DC ISW, CSW and CISW also retire in this model. The native tests check
+counter versus timer permissions, register writes, zeroing, exception entry and
+return. [Arm CNTKCTL_EL1](https://support.arm.com/documentation/111107/2026-03/AArch64-Registers/CNTKCTL-EL1--Counter-timer-Kernel-Control-Register) · [Arm SCTLR_EL1](https://support.arm.com/documentation/ddi0601/2026-03/AArch64-Registers/SCTLR-EL1--System-Control-Register--EL1-) · [Arm DC instruction encodings](https://support.arm.com/documentation/ddi0487/md/-Part-C-The-AArch64-Instruction-Set/-Chapter-C6-A64-Base-Instruction-Descriptions/-C6-2-Alphabetical-list-of-A64-base-instructions/-C6-2-145-DC)
+
+The symbolic checks model the source fragments for the initial table index,
+descriptor read bounds and 48-bit L1/L2 block and L3 page output addresses.
+They also check vector selection and the modeled PC, PSTATE, NZCV and stack
+restoration for an unchanged exception frame. The EC 0x18 check decodes the
+generated ISS back to all 22 instruction operand bits. Negative controls
+allow a tenth descriptor index bit and select the wrong stack for ERET.
+
+These are checks of specific arithmetic and state transitions with separate
+tests of the compiled board. The descriptor proof applies at each reached
+level given the admitted table-page guard. The exception model assumes
+supported AArch64 modes and an unchanged return frame, with ERET entered
+directly after exception entry. The symbolic checks do not model descriptor
+permissions, TLB lifetime, interrupt delivery or Linux boot.

@@ -1,0 +1,434 @@
+namespace fullsystem
+
+// Emit a Wasm function body. Parameters 0..5 are the board and RAM slices,
+// instruction budget and physical code offset. Locals 6/7 are i32 (retired
+// count and checked RAM offset), 8/9/10 are i64 (operands and result).
+priv struct Emitter {
+    priv bytes: [u8; 32768] = [0; 32768],
+    priv pos: u64 = 0,
+}
+
+priv fn Emitter.op(mut e: Emitter, byte: u8) {
+    e.bytes[e.pos] = byte
+    e.pos += 1
+}
+
+priv fn Emitter.get(mut e: Emitter, index: u8) {
+    e.op(0x20)
+    e.op(index)
+}
+
+priv fn Emitter.set(mut e: Emitter, index: u8) {
+    e.op(0x21)
+    e.op(index)
+}
+
+priv fn Emitter.imm(mut e: Emitter, value: u64) {
+    e.op(0x42)
+    let n = value.to_i64()
+    while n < -64 || n > 63 {
+        e.op(n.to_u8() | 128)
+        n >>= 7
+    }
+    e.op(n.to_u8() & 127)
+}
+
+priv fn Emitter.small(mut e: Emitter, value: u32) {
+    e.op(0x41)
+    if value >= 64 {
+        e.op(value.to_u8() | 128)
+        e.op((value >> 7).to_u8())
+    } else { e.op(value.to_u8()) }
+}
+
+priv fn Emitter.slot(mut e: Emitter, slot: u32) {
+    let n = slot * 8
+    if n >= 128 {
+        e.op(n.to_u8() | 128)
+        e.op((n >> 7).to_u8())
+    } else { e.op(n.to_u8()) }
+}
+
+priv fn Emitter.reg(mut e: Emitter, slot: u32, wide: bool, sp: bool) {
+    if slot == 31 && !sp {
+        e.imm(0)
+        return
+    }
+    e.get(0)
+    e.op(if wide { 0x29 } else { 0x35 })
+    e.op(if wide { 3 } else { 2 })
+    e.slot(slot)
+}
+
+priv fn Emitter.store(mut e: Emitter, slot: u32) {
+    e.op(0x37)
+    e.op(3)
+    e.slot(slot)
+}
+
+priv fn Emitter.result(mut e: Emitter, rd: u32, wide: bool, sp: bool) {
+    if !wide {
+        e.op(0xa7)
+        e.op(0xad)
+    }
+    e.set(10)
+    if rd != 31 || sp {
+        e.get(0)
+        e.get(10)
+        e.store(rd)
+    }
+}
+
+// Inputs are zero-extended to the target width. V is the top bit of
+// (a ^ result) & ((subtract ? a : result) ^ b).
+priv fn Emitter.flags(mut e: Emitter, wide: bool, arithmetic: bool, sub: bool) {
+    let sign: u64 = if wide { 63 } else { 31 }
+    e.get(0)
+    e.get(10)
+    e.imm(sign)
+    e.op(0x88)
+    e.imm(31)
+    e.op(0x86)
+    e.get(10)
+    e.op(0x50)
+    e.op(0xad)
+    e.imm(30)
+    e.op(0x86)
+    e.op(0x84)
+    if arithmetic {
+        e.get(if sub { 8 } else { 10 })
+        e.get(if sub { 9 } else { 8 })
+        e.op(if sub { 0x5a } else { 0x54 })
+        e.op(0xad)
+        e.imm(29)
+        e.op(0x86)
+        e.op(0x84)
+        e.get(8)
+        e.get(10)
+        e.op(0x85)
+        e.get(if sub { 8 } else { 10 })
+        e.get(9)
+        e.op(0x85)
+        e.op(0x83)
+        e.imm(sign)
+        e.op(0x88)
+        e.imm(28)
+        e.op(0x86)
+        e.op(0x84)
+    }
+    e.store(33)
+}
+
+priv fn Emitter.shift(mut e: Emitter, kind: u32, amount: u32, wide: bool) {
+    if amount == 0 { return }
+    if wide {
+        e.imm(amount.to_u64())
+        e.op(match kind { 0 => 0x86, 1 => 0x88, 2 => 0x87, _ => 0x8a })
+    } else {
+        e.op(0xa7)
+        e.small(amount)
+        e.op(match kind { 0 => 0x74, 1 => 0x76, 2 => 0x75, _ => 0x78 })
+        e.op(0xad)
+    }
+}
+
+priv fn Emitter.alu(mut e: Emitter, w: u32) -> bool {
+    let wide = (w >> 31) != 0
+    let rd = w & 31
+    let rn = (w >> 5) & 31
+    let rm = (w >> 16) & 31
+    let op = (w >> 29) & 3
+    let mask: u64 = if wide { std.u64.MAX } else { 0xffffffff }
+    let immediate = (w & 0x1f800000) == 0x11000000
+    let arith = immediate || (w & 0x1f200000) == 0x0b000000
+    if arith || (w & 0x1f000000) == 0x0a000000 {
+        let kind = (w >> 22) & 3
+        let amount = (w >> 10) & 63
+        if !immediate && ((!wide && amount >= 32) || (arith && kind == 3)) { return false }
+        let sub = op >= 2
+        let flags = if arith { (op & 1) != 0 } else { op == 3 }
+        e.reg(rn, wide, immediate)
+        e.set(8)
+        if immediate {
+            let b = ((w >> 10) & 4095).to_u64()
+            e.imm(if (w & 0x400000) == 0 { b } else { b << 12 })
+        } else {
+            e.reg(rm, wide, false)
+            e.shift(kind, amount, wide)
+            if (w & 0x200000) != 0 {
+                e.imm(mask)
+                e.op(0x85)
+            }
+        }
+        e.set(9)
+        e.get(8)
+        e.get(9)
+        if arith { e.op(if sub { 0x7d } else { 0x7c }) }
+        else { e.op(match op { 1 => 0x84, 2 => 0x85, _ => 0x83 }) }
+        e.result(rd, wide, immediate && !flags)
+        if flags { e.flags(wide, arith, sub) }
+    } else if (w & 0x1f800000) == 0x12800000 {
+        // MOVN, MOVZ and MOVK.
+        let shift = ((w >> 21) & 3) * 16
+        if op == 1 || (!wide && shift >= 32) { return false }
+        let value = ((w >> 5) & 65535).to_u64() << shift
+        e.imm(if op == 0 { value ^ mask } else { value })
+        if op == 3 {
+            e.reg(rd, wide, false)
+            e.imm(mask ^ (0xffffu64 << shift))
+            e.op(0x83)
+            e.op(0x84)
+        }
+        e.result(rd, wide, false)
+    } else if (w & 0x7fe00000) == 0x1b000000 {
+        // MADD / MSUB, including MUL.
+        e.reg((w >> 10) & 31, wide, false)
+        e.reg(rn, wide, false)
+        e.reg(rm, wide, false)
+        e.op(0x7e)
+        e.op(if (w & 0x8000) == 0 { 0x7c } else { 0x7d })
+        e.result(rd, wide, false)
+    } else if (w & 0x7fa00000) == 0x13800000 && rn == rm {
+        // EXTR with identical operands is ROR.
+        let amount = (w >> 10) & 63
+        if ((w >> 22) & 1) != (w >> 31) || (!wide && amount >= 32) { return false }
+        e.reg(rn, wide, false)
+        e.shift(3, amount, wide)
+        e.result(rd, wide, false)
+    } else if (w & 0x7f800000) == 0x53000000 {
+        // UBFM, including LSL and LSR.
+        let r = (w >> 16) & 63
+        let s = (w >> 10) & 63
+        if ((w >> 22) & 1) != (w >> 31) || (!wide && (r | s) >= 32) { return false }
+        e.reg(rn, wide, false)
+        e.imm(std.u64.MAX >> (63 - s))
+        e.op(0x83)
+        e.shift(3, r, wide)
+        if r <= s {
+            e.imm(std.u64.MAX >> (63 - s + r))
+            e.op(0x83)
+        }
+        e.result(rd, wide, false)
+    } else { return false }
+    true
+}
+
+priv fn Emitter.flag(mut e: Emitter, bit: u64) {
+    e.reg(33, false, false)
+    e.imm(1 << bit)
+    e.op(0x83)
+    e.op(0x50)
+    e.op(0x45)
+}
+
+priv fn Emitter.condition(mut e: Emitter, cond: u32) {
+    if cond >= 14 {
+        e.small(1)
+        return
+    }
+    let kind = cond >> 1
+    if kind <= 3 {
+        e.flag(match kind { 0 => 30, 1 => 29, 2 => 31, _ => 28 })
+    } else {
+        if kind == 4 { e.flag(29) }
+        else {
+            e.flag(31)
+            e.flag(28)
+            e.op(0x46)
+        }
+        if kind != 5 {
+            e.flag(30)
+            e.op(0x45)
+            e.op(0x71)
+        }
+    }
+    if (cond & 1) != 0 { e.op(0x45) }
+}
+
+// End the block by writing the selected PC. No speculative execution down
+// either path of a conditional branch.
+priv fn Emitter.branch(mut e: Emitter, w: u32, pc: u64) -> bool {
+    let cond = (w & 0xff000010) == 0x54000000
+    let compare = (w & 0x7e000000) == 0x34000000
+    let testbit = (w & 0x7e000000) == 0x36000000
+    if (w & 0x7c000000) == 0x14000000 {
+        if (w >> 31) != 0 {
+            e.get(0)
+            e.imm(pc + 4)
+            e.store(30)
+        }
+        e.get(0)
+        e.imm(pc.wrapping_add(((w << 6).to_i32() >> 4).to_u64()))
+    } else if cond || compare || testbit {
+        let off = if testbit { (w << 13).to_i32() >> 18 } else { (w << 8).to_i32() >> 13 }
+        e.get(0)
+        e.imm(pc.wrapping_add((off.to_i64() * 4).to_u64()))
+        e.imm(pc + 4)
+        if cond { e.condition(w & 15) }
+        else {
+            e.reg(w & 31, (w >> 31) != 0, false)
+            if testbit {
+                e.imm(1u64 << (((w >> 26) & 32) | ((w >> 19) & 31)))
+                e.op(0x83)
+            }
+            e.op(0x50)
+            if (w & 0x01000000) != 0 { e.op(0x45) }
+        }
+        e.op(0x1b)
+    } else { return false }
+    e.store(32)
+    true
+}
+
+// Scalar unsigned loads/stores. Addressing includes unsigned scaled,
+// signed unscaled, pre/post-index and X register with optional scaling.
+priv fn Emitter.memory(mut e: Emitter, w: u32, pc: u64, count: u32) -> bool {
+    if (w & 0x3e800000) != 0x38000000 { return false }
+    let size = w >> 30
+    let store = (w & 0x400000) == 0
+    let rn = (w >> 5) & 31
+    let rt = w & 31
+    let scaled = (w & 0x1000000) != 0
+    let indexed = !scaled && (w & 0x200000) != 0
+    let mode = (w >> 10) & 3
+    if indexed && (w & 0xec00) != 0x6800 { return false }
+    let update = !scaled && !indexed && (mode & 1) != 0
+    if update && rn == rt && rn != 31 { return false }
+    let off = if scaled { ((w >> 10) & 4095).to_u64() << size }
+        else { ((w << 11).to_i32() >> 23).to_u64() }
+
+    for i in 0..4 { e.get(i.to_u8()) }
+    e.reg(rn, true, true)
+    if indexed {
+        e.reg((w >> 16) & 31, true, false)
+        if (w & 4096) != 0 { e.shift(0, size, true) }
+        e.op(0x7c)
+    } else if !(update && mode == 1) {
+        e.imm(off)
+        e.op(0x7c)
+    }
+    e.small((1 << size) | (if store { 16 } else { 0 }))
+    e.get(5)
+    e.op(0x10) // call jit_address
+    e.op(0)
+    e.set(7)
+    e.get(7)
+    e.op(0x41)
+    e.op(0x7f)
+    e.op(0x46)
+    e.op(0x04) // if offset == -1, return the retired prefix
+    e.op(0x40)
+    e.get(0)
+    e.imm(pc)
+    e.store(32)
+    e.get(6)
+    e.small(count)
+    e.op(0x6a)
+    e.op(0x0f)
+    e.op(0x0b)
+
+    e.get(2)
+    e.get(7)
+    e.op(0x6a)
+    if store {
+        e.reg(rt, true, false)
+        e.op(match size { 0 => 0x3c, 1 => 0x3d, 2 => 0x3e, _ => 0x37 })
+    } else {
+        e.op(match size { 0 => 0x31, 1 => 0x33, 2 => 0x35, _ => 0x29 })
+    }
+    e.op(size.to_u8())
+    e.op(0)
+    if !store { e.result(rt, true, false) }
+    if update {
+        e.reg(rn, true, true)
+        e.imm(off)
+        e.op(0x7c)
+        e.result(rn, true, true)
+    }
+    true
+}
+
+@export("jit_compile")
+pub fn jit_compile(mut out: [u8], code: [u8], start: u64) -> u32 {
+    if out.len() < 32768 || (start & 0xff00000000000003) != 0 { return 0 }
+    let e = Emitter {}
+    // Two groups of locals. The count starts at zero.
+    e.op(2)
+    e.op(2)
+    e.op(0x7f)
+    e.op(3)
+    e.op(0x7e)
+    e.op(0x03) // loop
+    e.op(0x40)
+    let count: u32 = 0
+    let pc = start
+    let branch = false
+    // Keep an offset per guest instruction in the last 256 output bytes.
+    // Forward direct branches can join discontiguous pieces of a loop.
+    // Follow the taken path, returning the exact prefix on a side exit.
+    while count < 128 && e.pos < 31744 && pc - start + 4 <= code.len() {
+        let offset = pc - start
+        let w = std.bytes.load_u32_le(code, offset)
+        branch = e.branch(w, pc)
+        if !branch && !e.alu(w) && !e.memory(w, pc, count) { break }
+        let index = 32512 + count.to_u64() * 2
+        out[index] = offset.to_u8()
+        out[index + 1] = (offset >> 8).to_u8()
+        count += 1
+        if branch {
+            let conditional = (w & 0xff000010) == 0x54000000
+            let direct = (w & 0xfc000000) == 0x14000000
+            if !conditional && !direct { break }
+            let delta = if conditional { ((w << 8).to_i32() >> 13).to_i64() * 4 }
+                else { ((w << 6).to_i32() >> 4).to_i64() }
+            if delta <= 4 || delta.to_u64() >= 4096 - (pc & 4095) { break }
+            pc += delta.to_u64()
+            if conditional {
+                e.reg(32, true, false)
+                e.imm(pc)
+                e.op(0x52) // i64.ne
+                e.op(0x04)
+                e.op(0x40)
+                e.get(6)
+                e.small(count)
+                e.op(0x6a)
+                e.op(0x0f)
+                e.op(0x0b)
+            }
+            branch = false
+        } else {
+            pc += 4
+            if (pc & 4095) == 0 { break }
+        }
+    }
+    if count == 0 { return 0 }
+    if !branch {
+        e.get(0)
+        e.imm(pc)
+        e.store(32)
+    }
+    e.get(6)
+    e.small(count)
+    e.op(0x6a)
+    e.set(6)
+    if branch {
+        // The current physical page cannot change while this synchronous
+        // call is running. Full iterations only, even for a u32::MAX budget.
+        e.get(4)
+        e.get(6)
+        e.op(0x6b)
+        e.small(count)
+        e.op(0x4f)
+        e.reg(32, true, false)
+        e.imm(start)
+        e.op(0x51)
+        e.op(0x71)
+        e.op(0x0d)
+        e.op(0)
+    }
+    e.op(0x0b)
+    e.get(6)
+    e.op(0x0b)
+    for i in 0..e.pos { out[i] = e.bytes[i] }
+    (count << 16) | e.pos.to_u32()
+}

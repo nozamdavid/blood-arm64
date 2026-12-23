@@ -55,6 +55,14 @@ priv fn tick_timers(mut s: [u64]) {
 }
 
 priv fn bank(op: u32) -> u64 {
+    // ID_AA64DFR0_EL1 reports six breakpoint and four watchpoint pairs.
+    // Preserve the per-CPU configuration without generating debug exceptions.
+    if (op & 0xfffff080) == 0xd5100080 {
+        let n = ((op >> 8) & 15).to_u64()
+        let control = ((op >> 5) & 1).to_u64()
+        if (op & 64) == 0 && n < 6 { return 236 + 2 * n + control }
+        if (op & 64) != 0 && n < 4 { return 248 + 2 * n + control }
+    }
     match op {
         0xd5181000 => SCTLR, 0xd5181040 => CPACR,
         0xd5182000 => TTBR0, 0xd5182020 => TTBR1, 0xd5182040 => TCR,
@@ -62,6 +70,7 @@ priv fn bank(op: u32) -> u64 {
         0xd5185200 => ESR, 0xd5186000 => FAR, 0xd5187400 => PAR,
         0xd518a200 => MAIR, 0xd518c000 => VBAR, 0xd518d080 => TLS1,
         0xd51bd060 => TLSRO, 0xd518e100 => CNTKCTL, 0xd5100240 => 128,
+        0xd518d020 => 133, // CONTEXTIDR_EL1
         0xd51be240 => PHYS + 1, 0xd51be340 => VIRT + 1,
         _ => 0,
     }
@@ -72,7 +81,7 @@ priv fn read_sys(s: [u64], op: u32) -> Option<u64> {
     if index != 0 { return .Some(s[index]) }
     match op {
         0xd5180000 => .Some(0x410fd034), // Cortex-A53, revision 4
-        0xd51800a0 => .Some(0x80000000),
+        0xd51800a0 => .Some(0x80000000 | core(s)),
         0xd5180400 => .Some(0x11), // A64 EL0 and EL1, FP and AdvSIMD
         0xd5180500 => .Some(0x10305006),
         0xd5180700 => .Some(0x0000000000ff0005), // 48-bit PA, 4 KiB
@@ -95,7 +104,7 @@ priv fn read_sys(s: [u64], op: u32) -> Option<u64> {
 priv fn write_sys(mut s: [u64], op: u32, value: u64) -> bool {
     let index = bank(op)
     if index != 0 {
-        s[index] = value
+        s[index] = if index == 133 { value & 0xffffffff } else { value }
         if index >= SCTLR && index <= TTBR1 { flush(mut s) }
         return true
     }
@@ -124,6 +133,7 @@ priv fn system(mut c: arm64.Cpu, mut s: [u64], ram: [u8], w: u32) -> bool {
         c.clear_exclusive()
         return true
     }
+    if user(s) && extended_user_system(mut c, mut s, w) { return true }
     if user(s) && op != 0xd51bd060 && op != 0xd51be000 && op != 0xd51be040 && op != 0xd51be020 {
         return false
     }
@@ -147,7 +157,7 @@ priv fn system(mut c: arm64.Cpu, mut s: [u64], ram: [u8], w: u32) -> bool {
             },
             0xd5087100 | 0xd5087500 | 0xd5087620 | 0xd50b7520 |
             0xd50b7a20 | 0xd50b7b20 | 0xd50b7e20 => (),
-            _ => return false,
+            _ => if !extended_el1_cache(w) { return false },
         }
     } else if (w & 0xffd00000) == 0xd5100000 {
         if (w & 0x200000) != 0 {

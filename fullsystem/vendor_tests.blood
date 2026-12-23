@@ -1,0 +1,42 @@
+namespace fullsystem
+
+test "EL1 debug comparator pairs round-trip independently and stay private to each CPU" {
+    let c = arm64.Cpu.el0()
+    let s: [u64; 1856] = [0; 1856]
+    s[CPUS] = 2
+    s[PS] = 5
+    s[PEER + PS] = 5
+    for i in 0..20 {
+        let op = if i < 12 { 0xd5100080u32 } else { 0xd51000c0u32 }
+        let n = if i < 12 { i / 2 } else { (i - 12) / 2 }
+        c.x[21] = i + 1
+        assert system(mut c, mut s, [], op | (n.to_u32() << 8) | ((i.to_u32() & 1) << 5) | 21)
+    }
+    for cpu in 0..2 {
+        for i in 0..20 {
+            let op = if i < 12 { 0xd5300080u32 } else { 0xd53000c0u32 }
+            let n = if i < 12 { i / 2 } else { (i - 12) / 2 }
+            assert system(mut c, mut s, [], op | (n.to_u32() << 8) | ((i.to_u32() & 1) << 5))
+            assert c.x[0] == (if cpu == 0 { i + 1 } else { 0 })
+        }
+        switch_core(mut s)
+    }
+    assert !system(mut c, mut s, [], 0xd51006a0) // DBGBCR6
+    assert !system(mut c, mut s, [], 0xd51004c0) // DBGWVR4
+    s[PS] = 0
+    assert !system(mut c, mut s, [], 0xd51000b5)
+    assert !system(mut c, mut s, [], 0xd53000b5)
+}
+
+test "CONTEXTIDR_EL1 stores only the 32-bit process ID and denies EL0 access" {
+    let c = arm64.Cpu.el0()
+    let s: [u64; 768] = [0; 768]
+    s[PS] = 5
+    c.x[0] = 0xabcdef0123456789
+    assert system(mut c, mut s, [], 0xd518d020)
+    assert system(mut c, mut s, [], 0xd538d021)
+    assert c.x[1] == 0x23456789
+    s[PS] = 0
+    assert !system(mut c, mut s, [], 0xd518d020)
+    assert !system(mut c, mut s, [], 0xd538d020)
+}

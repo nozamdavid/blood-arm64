@@ -33,23 +33,31 @@ priv fn save(mut s: [u64], c: arm64.Cpu) {
     s[105] = c.exclusive_high
 }
 
-priv fn firmware(mut c: arm64.Cpu) -> u32 {
+priv fn firmware(mut c: arm64.Cpu, mut s: [u64]) -> u32 {
     let fnid = c.x[0].to_u32()
     if fnid == 0x84000008 || fnid == 0x84000009 { return 3 }
-    c.x[0] = if fnid == 0x84000000 { 2 } else { std.u64.MAX }
+    c.x[0] = if fnid == 0x84000000 { 2 }
+        else if fnid == 0x84000003 { cpu_on(mut s, c.x[1] & 0xffffffff, c.x[2] & 0xffffffff, c.x[3] & 0xffffffff) }
+        else if fnid == 0xc4000003 { cpu_on(mut s, c.x[1], c.x[2], c.x[3]) }
+        else { std.u64.MAX }
     c.pc += 4
     0
 }
 
-priv fn idle(mut s: [u64]) {
-    tick_timers(mut s)
-    if pending(s) { return }
+priv fn until_timer(s: [u64]) -> u64 {
     let skip: u64 = FREQ / 100
     for i in 0..2 {
         let slot = PHYS + i * 2
         let delta = s[slot + 1].wrapping_sub(s[TIME])
         if (s[slot] & 3) == 1 && delta < skip { skip = delta }
     }
+    skip
+}
+
+priv fn idle(mut s: [u64]) {
+    tick_timers(mut s)
+    if pending(s) { return }
+    let skip = until_timer(s)
     s[TIME] += skip
     if s[173] != 0 { s[174] = skip }
 }
@@ -58,6 +66,7 @@ priv fn loop_cpu(mut c: arm64.Cpu, mut s: [u64], mut ram: [u8], budget: u64) -> 
     let empty: [u8; 0] = []
     for i in 0..budget {
         if s[172] != 0 { return 1 }
+        if s.len() > 768 && s[175] != 0 { return 9 }
         if (i & 31) == 0 || (s[PS] & 128) == 0 {
             tick_timers(mut s)
             if (s[PS] & 128) == 0 && pending(s) { exception(mut c, mut s, 0, true) }
@@ -82,13 +91,18 @@ priv fn loop_cpu(mut c: arm64.Cpu, mut s: [u64], mut ram: [u8], budget: u64) -> 
         s[150] = w.to_u64()
         if (w & 0xfe000000) == 0xd4000000 || w == 0xd69f03e0 {
             if w == 0xd4000002 && !user(s) {
-                let status = firmware(mut c)
+                let status = firmware(mut c, mut s)
                 if status != 0 { return status }
                 continue
             }
             if w == 0xd503207f && !user(s) {
-                idle(mut s)
                 c.pc = pc.wrapping_add(4)
+                if smp(s) {
+                    tick_timers(mut s)
+                    if !pending(s) { return 10 }
+                    continue
+                }
+                idle(mut s)
                 if s[174] != 0 { return 8 }
                 continue
             }
@@ -111,6 +125,8 @@ priv fn loop_cpu(mut c: arm64.Cpu, mut s: [u64], mut ram: [u8], budget: u64) -> 
             .Breakpoint { imm } => exception(mut c, mut s, (0x3c << 26) | imm.to_u64(), false),
             .Faulted { fault } => {
                 if !transfer(mut c, mut s, mut ram, w, fault) { return 6 }
+                // A peer store may always cause a spurious exclusive-store failure.
+                if smp(s) && fault.access == .Store { s[PEER + 102] = 0 }
             },
             .Unsupported { .. } | .InvalidMap => {
                 if !user(s) { return 2 }
@@ -118,13 +134,20 @@ priv fn loop_cpu(mut c: arm64.Cpu, mut s: [u64], mut ram: [u8], budget: u64) -> 
             },
         }
     }
-    if s[172] != 0 { 1 } else { 0 }
+    if s[172] != 0 { 1 } else if s.len() > 768 && s[175] != 0 { 9 } else { 0 }
 }
 
 @export("board_run")
 pub fn board_run(mut s: [u64], mut ram: [u8], budget: u32) -> u32 {
-    if s.len() != 768 || ram.len() != 0x8000000 { return 7 }
+    if s.len() < 768 || ram.len() != 0x8000000 { return 7 }
     s[174] = 0
+    if smp(s) {
+        if s[CURRENT] != 0 || s[ONLINE] > 1 || s[TURN] > s[ONLINE] || s[LEFT] > QUANTUM { return 7 }
+        let status = schedule(mut s, mut ram, budget.to_u64())
+        s[1799] = s[CURRENT]
+        if s[CURRENT] != 0 { switch_core(mut s) }
+        return status
+    }
     let c = resume(s)
     let status = loop_cpu(mut c, mut s, mut ram, budget.to_u64())
     save(mut s, c)

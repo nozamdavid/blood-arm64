@@ -1,0 +1,17 @@
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        framebuffer@47800000 {
+            reg = <0 0x47800000 0 0x800000>;
+            no-map;
+        };
+    };
+    framebuffer@47800000 {
+        compatible = "simple-framebuffer";
+        reg = <0 0x47800000 0 0x300000>;
+        width = <1024>;
+        height = <768>;
+        stride = <4096>;
+        format = "x8r8g8b8";
+    };

@@ -17,7 +17,13 @@
   </header>
   <main>
     <section aria-label="Linux console" id="terminal"></section>
+    <div id="screen" hidden>
+      <canvas id="desktop" tabindex="0" aria-label="Linux desktop" width="1024" height="768"></canvas>
+    </div>
     <div class="tools">
+      <button data-key="12" hidden>Applications</button>
+      <button data-key="20" hidden>Terminal</button>
+      <button data-key="6" hidden>Files</button>
       <strong>Run</strong>
       <button data-command="uname -a">Kernel</button>
       <button data-command="cat /proc/cpuinfo">CPU</button>
@@ -30,7 +36,8 @@
     </div>
   </main>
   <footer>
-    <span><b>Blood ARM64</b></span>
+    <span><a href="https://github.com/nozamdavid/blood-arm64" target="_blank" rel="noopener">Source</a>
+      · <a href="https://github.com/nozamdavid/blood-arm64/releases" target="_blank" rel="noopener">Releases &amp; notices</a></span>
     <span><output id="blood">0</output> <span id="units">instructions</span></span>
     <span><output id="syscalls">0</output> syscalls</span>
     <span><output id="faults">0</output> <span id="events">page faults</span></span>

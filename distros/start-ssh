@@ -1,0 +1,14 @@
+#!/bin/sh
+# Dropbear accepts public keys only. Keep host identity alongside the persistent home.
+set -eu
+umask 077
+cd /root
+if [ ! -s .ssh/authorized_keys ]; then
+    echo 'Add a public key to /root/.ssh/authorized_keys first' >&2
+    exit 1
+fi
+chmod 700 .ssh
+chmod 600 .ssh/authorized_keys
+key=/root/.ssh/dropbear_ed25519_host_key
+if [ ! -f "$key" ]; then dropbearkey -t ed25519 -f "$key"; fi
+exec dropbear -E -s -r "$key" -p 22

@@ -37,6 +37,7 @@ assert.equal(sent, commands.length);
 assert.equal(waits > 0, cooperative);
 assert.ok(result.irqs && result.userCycles && result.syscalls);
 function verifyBoot(serial) {
+  serial = serial.replace(/^\[\s*\d+\.\d+\] /gm, "");
   assert.match(serial, /Linux version 6\.12\.0 /);
   assert.match(serial, /All CPU\(s\) started at EL1/);
   for (const line of ["Blood AArch64 Linux ready", "aarch64", "42", "/dev/ttyAMA0", "roundtrip-ok", "8256", "reboot: Power down"]) {

@@ -1,0 +1,161 @@
+namespace fullsystem
+
+test "PSCI CPU_ON initializes a distinct masked EL1h CPU exactly once" {
+    let s: [u64; 1856] = [0; 1856]
+    assert cpu_on(mut s, 1, RAM, 7).to_i64() == -2
+    s[CPUS] = 2
+    assert cpu_on(mut s, 2, RAM, 7).to_i64() == -2
+    assert cpu_on(mut s, 0, RAM, 7).to_i64() == -4
+    assert cpu_on(mut s, 1, RAM + 3, 7).to_i64() == -9
+    assert cpu_on(mut s, 1, RAM + 0x8000000, 7).to_i64() == -9
+    assert s[ONLINE] == 0
+    assert cpu_on(mut s, 1, RAM + 8, 7) == 0
+    assert cpu_on(mut s, 1, RAM, 0).to_i64() == -4
+    s[0] = 42
+    s[TIME] = 99
+    s[TLS1] = 17
+    s[256] = 1
+    switch_core(mut s)
+    assert core(s) == 1
+    assert s[0] == 7 && s[32] == RAM + 8 && s[PS] == 0x3c5
+    assert s[TLS1] == 0 && s[TIME] == 99 && s[256] == 0
+    switch_core(mut s)
+    assert s[0] == 42 && s[TLS1] == 17
+}
+
+test "SGIs remember sender and SPI routing uses the target CPU" {
+    let s: [u64; 1856] = [0; 1856]
+    s[CPUS] = 2
+    enable_gic(mut s)
+    assert mmio(mut s, DIST + 4, 4, false, 0) == 0x21
+    write_device(mut s, DIST + 0xf00, 0x00020007)
+    assert !pending(s)
+    switch_core(mut s)
+    assert mmio(mut s, DIST + 0x800, 4, false, 0) == 0x02020202
+    assert !pending(s)
+    enable_gic(mut s)
+    write_device(mut s, DIST + 0xf00, 0x02000007)
+    assert mmio(mut s, CPU_IF + 12, 4, false, 0) == 0x407
+    write_device(mut s, CPU_IF + 16, 0x407)
+    assert mmio(mut s, CPU_IF + 12, 4, false, 0) == 7
+    write_device(mut s, CPU_IF + 16, 7)
+    assert !pending(s)
+    write_device(mut s, DIST + 0xf00, 0x01000005)
+    s[176] = 1 << 33
+    assert !pending(s)
+    switch_core(mut s)
+    assert mmio(mut s, CPU_IF + 12, 4, false, 0) == 0x405
+    write_device(mut s, CPU_IF + 16, 0x405)
+    assert mmio(mut s, CPU_IF + 12, 4, false, 0) == 33
+}
+
+test "budget boundaries preserve quantum, host event and peer reservation invalidation" {
+    let s: [u64; 1856] = [0; 1856]
+    let ram: [u8; 4096] = [0; 4096]
+    s[CPUS] = 2
+    s[32] = RAM
+    s[PS] = 0x3c5
+    assert cpu_on(mut s, 1, RAM + 8, RAM + 24) == 0
+    put(mut ram, 0, 0x14000000) // b .
+    put(mut ram, 8, 0xf9000000) // str x0, [x0]
+    s[102] = 8
+    assert schedule(mut s, mut ram, QUANTUM - 1) == 0
+    assert s[LEFT] == 1 && s[TURN] == 0
+    s[175] = 1
+    assert schedule(mut s, mut ram, 1) == 9
+    assert s[LEFT] == 1
+    s[175] = 0
+    assert schedule(mut s, mut ram, 2) == 0
+    assert s[STATS] == QUANTUM && s[STATS + 4] == 1
+    assert s[PEER + 102] == 0
+    assert read(ram, 24, 8) == RAM + 24
+}
+
+test "WFI sleeps only the issuing core and skips to the first banked deadline" {
+    let s: [u64; 1856] = [0; 1856]
+    let ram: [u8; 4096] = [0; 4096]
+    s[CPUS] = 2
+    s[32] = RAM
+    s[PS] = 0x3c5
+    assert cpu_on(mut s, 1, RAM, 0) == 0
+    put(mut ram, 0, 0x14000000d503207f) // wfi; b .
+    s[VIRT] = 1
+    s[VIRT + 1] = 75
+    s[PEER + VIRT] = 1
+    s[PEER + VIRT + 1] = 50
+    s[173] = 1
+    assert schedule(mut s, mut ram, 1) == 0
+    assert s[TIME] == 1 && s[ASLEEP] == 1 && s[TURN] == 1
+    assert schedule(mut s, mut ram, 2) == 8
+    assert s[106] == 2 && s[TIME] == 50 && s[174] == 48
+    assert s[ASLEEP] == 1 && s[ASLEEP + 1] == 1
+}
+
+// Single SGIR write, two initially idle interfaces, both CPUs online.
+priv const SGI_CASES: u64 = 384
+
+@derive(Copy, Eq, Hash)
+priv struct Delivery {
+    priv key: u64,
+    priv cpu0: u64,
+    priv cpu1: u64,
+}
+
+@derive(Copy)
+priv struct SgiModel {}
+
+impl verify.Named<u64> for SgiModel {
+    fn action_name(_m: Self, key: u64) -> str { "send $key" }
+}
+
+impl verify.Model<Delivery, u64> for SgiModel {
+    fn init(_m: Self, mut out: Vec<Delivery>) {
+        out.push(Delivery { key: SGI_CASES, cpu0: 0, cpu1: 0 })
+    }
+    fn actions(_m: Self, p: Delivery, mut out: Vec<u64>) {
+        if p.key == SGI_CASES {
+            for i in 0..SGI_CASES { out.push(i) }
+        }
+    }
+    fn step(_m: Self, _p: Delivery, key: u64) -> Option<Delivery> {
+        let s: [u64; 1856] = [0; 1856]
+        s[CPUS] = 2
+        s[ONLINE] = 1
+        enable_gic(mut s)
+        switch_core(mut s)
+        enable_gic(mut s)
+        if (key & 64) == 0 { switch_core(mut s) }
+        let bits = (key & 15) | (((key >> 4) & 3) << 16) | ((key >> 7) << 24)
+        write_device(mut s, DIST + 0xf00, bits)
+        if core(s) == 1 { switch_core(mut s) }
+        let cpu0 = mmio(mut s, CPU_IF + 12, 4, false, 0)
+        switch_core(mut s)
+        let cpu1 = mmio(mut s, CPU_IF + 12, 4, false, 0)
+        .Some(Delivery { key, cpu0, cpu1 })
+    }
+    fn check(_m: Self, p: Delivery, mut broken: Vec<verify.FailureId>) {
+        if p.key == SGI_CASES { return }
+        let k = p.key
+        let sender = k / 64 % 2
+        let targets = match k / 128 {
+            0 => k / 16 % 4,
+            1 => 2 - sender,
+            _ => 1 + sender,
+        }
+        let iar = sender * 1024 + k % 16
+        if p.cpu0 != (if targets % 2 == 1 { iar } else { 1023 }) ||
+            p.cpu1 != (if targets >= 2 { iar } else { 1023 }) {
+            broken.push(verify.FailureId.invariant("SGI targets and source", .Custom("send $k")))
+        }
+    }
+}
+
+test "all two-CPU SGI IDs, senders, valid filters and two-bit target lists" {
+    let proof = verify.spec<SgiModel, Delivery, u64>(SgiModel {}).try_explore(.{ name: "sgi" })
+    proof.verdict.assert_proved()
+    if proof.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert edges == SGI_CASES && states == SGI_CASES + 1
+    } else {
+        assert false
+    }
+}

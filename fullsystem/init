@@ -14,6 +14,19 @@ mount -t devtmpfs devtmpfs /dev || echo 'using static device nodes'
 if [ -c /dev/ttyAMA0 ]; then
     exec </dev/ttyAMA0 >/dev/ttyAMA0 2>&1
 fi
+if [ -e /proc/device-tree/chosen/boot-time ]; then
+    if [ -b /dev/vda ]; then
+        mount -t ext4 /dev/vda /data && export HOME=/data
+    fi
+    ip link set lo up
+    if [ -e /sys/class/net/eth0 ]; then
+        ip addr add 10.0.2.15/24 dev eth0
+        ip link set eth0 up
+        ip route add default via 10.0.2.2
+        echo 'nameserver 10.0.2.3' >/etc/resolv.conf
+    fi
+    cd "$HOME" || cd /
+fi
 stty rows 24 cols 80
 echo 'Blood AArch64 Linux ready'
 exec /bin/busybox setsid -c /bin/sh -i

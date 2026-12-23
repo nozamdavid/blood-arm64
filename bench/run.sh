@@ -4,7 +4,7 @@
 #
 #   bench/run.sh /path/to/unkernel [bench.py options]
 #
-# BENCH_BASELINE selects the "before" revision (default 693c06d).
+# BENCH_BASELINE selects the "before" revision (default interpreter-baseline).
 # BENCH_TARGETS selects "native", "wasm" or both (default).
 # BENCH_ADAPTER selects the linuxcpu revision wrapped around both CPUs (HEAD).
 set -euo pipefail
@@ -14,7 +14,7 @@ export PATH="$root/.toolchain:$root/.toolchain/zig/ziglang:$root/.toolchain/lld/
 source_repo=${1:?usage: bench/run.sh /path/to/unkernel [bench.py options]}
 shift
 revision=a406e9d3a6c491bafad70b48596d3ee6f66aee0e
-baseline=${BENCH_BASELINE:-693c06d}
+baseline=${BENCH_BASELINE:-interpreter-baseline}
 out=$root/build/bench
 
 # kwemu: committed sources only, ReleaseFast for Blood's default x86-64-v3.

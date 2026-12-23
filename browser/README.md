@@ -1,13 +1,12 @@
 # Linux console in a browser
 
-The console has two ways to run Linux. When the [ARM64 board](../fullsystem/README.md)
-is built, it is the default. Blood executes an upstream Linux 6.12 ARM64
-kernel and BusyBox at EL1 and EL0. Its WebAssembly module has zero imports.
-A [worker](site/board-worker.mjs) loads the Image, device tree and initramfs,
-relays PL011 bytes, and yields during guest idle. The guest has 128 MiB of
-volatile RAM, one CPU and no network. Use `poweroff -f` to shut it down.
+The [standalone site](https://nozamdavid.github.io/blood-arm64/) boots
+ARM64 Linux entirely in the browser. Blood executes EL1 and EL0 code. Its
+Wasm board module has zero imports. A [worker](site/board-worker.mjs)
+provides the serial line, disk, network and optional framebuffer display.
+The standard Linux 6.12 board has 128 MiB of RAM and one or two CPUs.
 
-The other machines use unkernel's WebAssembly Linux 7.3.8+ port. The
+Optional compatibility machines use unkernel's WebAssembly Linux 7.3.8+ port. The
 [Blood CPU](../linuxcpu/run.blood) executes all AArch64 userspace code
 including init, BusyBox and dynamically linked programs. No browser
 machine has a kwemu fallback.
@@ -29,14 +28,68 @@ npm --prefix browser test
 npm --prefix browser start
 ```
 
-Open [the console](http://localhost:4179/) and wait for `blood-arm64 #`.
-The [standalone site](http://localhost:4179/board/) under `build/browser/board/`
-only needs static HTTP hosting with module MIME types. Its payload contains
-the terminal, board, guest boot files, kernel configuration and notices. No
-SDK or unkernel Wasm binary is loaded. Refresh this directory with
-`npm --prefix browser run build:board` after rebuilding board assets.
-Before redistributing the kernel or BusyBox, review the notices and
-corresponding source requirements.
+Open [the standalone site](http://localhost:4179/board/). The last two
+build and test commands before server startup are optional and add the
+compatibility machines at [the root](http://localhost:4179/). Use Node 24,
+`mkfs.ext4` from e2fsprogs, a secure context (localhost or HTTPS), a recent
+browser and a separate tab per machine. Rebuild the static files after
+changing board assets. Serve `build/browser/board/` with standard module MIME
+types. The standalone page requires no SDK, JSPI or cross-origin isolation.
+
+### Standalone profiles
+
+To include the optional guest images and the JIT run the following from the
+project root after building the board. See [guest prerequisites](../distros/README.md).
+
+```sh
+distros/build.sh
+distros/vendor.sh
+node jit/build-board.mjs
+npm --prefix browser run build:board
+BLOOD_NETWORK=1 npm --prefix browser start
+```
+
+| URL under `/board/` | Guest |
+| --- | --- |
+| `?distro=board` | Linux 6.12 and BusyBox |
+| `?distro=board-smp` | Two interleaved CPUs, check `cat /sys/devices/system/cpu/online` |
+| `?distro=desktop` | Alpine framebuffer desktop locally, small BusyBox desktop on Pages |
+| `?distro=native-alpine` or `?distro=native-debian` | Distribution userspace on upstream Linux 6.12 |
+| `?distro=alpine-vendor` or `?distro=debian-vendor` | Distribution kernel, drivers and userspace |
+
+**Storage.** A separate 64 MiB ext4 disk per profile lives in the origin
+private file system. Use `/data` on BusyBox. The distribution and desktop
+profiles bind the disk's root directory to `/root`. The rest of the root
+filesystem, including package installs, lives in RAM. Use `sync` and **Power off**
+before closing a tab. Restarting a running guest can lose buffered writes.
+Append `&data=0` for a disposable disk. Browser storage can be evicted.
+
+**Save snapshot** captures RAM, queued input, CPU and device state and
+the disk between slices. **Resume snapshot** uses a private RAM copy to
+preserve any later disk changes. Save again to retain new work. Snapshots
+are trusted local data, scoped by profile and network attachment. Active
+network sessions and terminal scrollback are external and do not resume.
+Browser data clearing removes both snapshots and disks.
+
+**Network.** Try `wget -qO- http://vm.local/`. The standalone network is
+local unless the loopback server starts with `BLOOD_NETWORK=1`. That enables
+only the [listed mirrors](../net/README.md). Append `&net=0` to remove the
+NIC. The Node SSH forwarder is separate. Append `&jit=1` to try the
+[optional translator](../jit/BOARD.md) on a single CPU. The footer shows
+which engine, storage and network are active.
+
+**Desktop.** Click the canvas to focus it. Applications, Terminal and Files
+send shortcuts to the guest. The ARM64 guest draws the 1024 × 768 display,
+opens a shell via a pseudoterminal and reads real guest files. The browser
+copies pixels and sends keyboard and mouse events over PL011.
+
+**Distribution.** Run `distros/public-desktop.sh` then
+`node browser/board-site.mjs --public` to build `build/browser/public/`
+with the BusyBox profiles only. The [release](https://github.com/nozamdavid/blood-arm64/releases)
+contains the site, kernel config, notices and corresponding source archives.
+Review the source and notice requirements before redistributing binaries.
+
+### Compatibility machines
 
 Skip the three board commands for just the unkernel machines. The
 [BusyBox machine](http://localhost:4179/?distro=base) has 256 MiB of RAM

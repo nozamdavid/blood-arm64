@@ -1,0 +1,84 @@
+namespace fullsystem
+
+priv const BLOCK_MMIO: u64 = 0x0a000000
+priv const NET_MMIO: u64 = 0x0a001000
+
+priv fn vwrite(mut s: [u64], pa: u64, x: u64) {
+    let _ = board_mmio(mut s, pa, 4, true, x)
+}
+
+priv fn vread(mut s: [u64], pa: u64) -> u64 { board_mmio(mut s, pa, 4, false, 0) }
+
+test "virtio probe, modern features and configuration" {
+    let small: [u64; 768] = [0; 768]
+    assert vread(mut small, BLOCK_MMIO + 8) == 0
+    let s: [u64; 1024] = [0; 1024]
+    s[VIRT_BLK] = 2
+    s[VIRT_BLK + 1] = 0x100000002
+    s[VIRT_NET] = 1
+    s[VIRT_NET + 1] = 0x020000000002
+    assert vread(mut s, BLOCK_MMIO) == 0x74726976
+    assert vread(mut s, BLOCK_MMIO + 4) == 2
+    assert vread(mut s, BLOCK_MMIO + 8) == 2
+    assert vread(mut s, BLOCK_MMIO + 0x100) == 2
+    assert vread(mut s, BLOCK_MMIO + 0x104) == 1
+    assert vread(mut s, BLOCK_MMIO + 0x10c) == 126
+    assert vread(mut s, NET_MMIO + 8) == 1
+    assert board_mmio(mut s, NET_MMIO + 0x105, 1, false, 0) == 2
+    assert board_mmio(mut s, NET_MMIO + 0x104, 2, false, 0) == 0x200
+    assert vread(mut s, NET_MMIO + 0x10) == 32
+    assert vread(mut s, BLOCK_MMIO + 0x10) == 4
+    vwrite(mut s, BLOCK_MMIO + 0x14, 1)
+    assert vread(mut s, BLOCK_MMIO + 0x10) == 1
+    vwrite(mut s, BLOCK_MMIO + 0x14, 2)
+    assert vread(mut s, BLOCK_MMIO + 0x10) == 0
+    vwrite(mut s, BLOCK_MMIO + 0x70, 11)
+    assert vread(mut s, BLOCK_MMIO + 0x70) == 3 // VERSION_1 missing
+    vwrite(mut s, BLOCK_MMIO + 0x20, 1)
+    vwrite(mut s, BLOCK_MMIO + 0x24, 1)
+    vwrite(mut s, BLOCK_MMIO + 0x20, 1)
+    vwrite(mut s, BLOCK_MMIO + 0x70, 11)
+    assert vread(mut s, BLOCK_MMIO + 0x70) == 3 // unsupported feature
+}
+
+test "virtio queue selection, address halves, notification, ISR and reset" {
+    let s: [u64; 1024] = [0; 1024]
+    s[VIRT_NET] = 1
+    let base = NET_MMIO
+    vwrite(mut s, base + 0x30, 0xffffffff)
+    assert vread(mut s, base + 0x34) == 0
+    vwrite(mut s, base + 0x30, 1)
+    assert vread(mut s, base + 0x34) == 128
+    vwrite(mut s, base + 0x38, 63)
+    vwrite(mut s, base + 0x44, 1)
+    assert vread(mut s, base + 0x44) == 0
+    vwrite(mut s, base + 0x38, 64)
+    vwrite(mut s, base + 0x84, 0x1234)
+    vwrite(mut s, base + 0x80, 0x567890ab)
+    vwrite(mut s, base + 0x44, 1)
+    vwrite(mut s, base + 0x84, 0)
+    assert s[VIRT_NET + 26] == 0x1234567890ab
+    assert vread(mut s, base + 0x44) == 1
+    vwrite(mut s, base + 0x30, 0)
+    assert vread(mut s, base + 0x44) == 0
+    vwrite(mut s, base + 0x50, 1)
+    assert s[175] == 0
+    vwrite(mut s, base + 0x24, 1)
+    vwrite(mut s, base + 0x20, 1)
+    vwrite(mut s, base + 0x70, 15)
+    vwrite(mut s, base + 0x50, 0)
+    assert s[175] == 0
+    vwrite(mut s, base + 0x50, 1)
+    assert s[175] == 1
+    s[175] = 0
+    s[VIRT_NET + 3] = 3
+    s[176] = 3 << 34
+    vwrite(mut s, base + 0x64, 1)
+    assert vread(mut s, base + 0x60) == 2
+    assert s[176] == 3 << 34
+    vwrite(mut s, base + 0x64, 2)
+    assert s[176] == 1 << 34
+    vwrite(mut s, base + 0x70, 0)
+    assert vread(mut s, base + 8) == 1
+    for i in 2..32 { assert s[VIRT_NET + i] == 0 }
+}

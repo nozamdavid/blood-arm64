@@ -8,15 +8,22 @@ boots an upstream Linux 6.12 ARM64 kernel to an interactive BusyBox shell.
 Blood executes both kernel (EL1) and user (EL0) instructions, translates
 addresses and drives the timer, interrupt controller and serial port.
 
-- **Boot the ARM64 kernel in a browser.** Follow the
-  [console guide](browser/README.md). The standalone board needs no kwemu,
-  unkernel or host VM. It has one CPU and 128 MiB of volatile RAM.
-- **Run Alpine or Debian, or try two CPUs and a live snapshot.** The
-  [additional machines](browser/README.md#distributions-storage-and-networking)
-  use unkernel's WebAssembly Linux port. The [Blood CPU](linuxcpu/run.blood)
-  executes all ARM64 userspace code. The distribution machines have
-  separate persistent overlays and restricted HTTP networking. The
-  [two-CPU machine](multicore/README.md) runs BusyBox in shared memory.
+[Open the desktop](https://nozamdavid.github.io/blood-arm64/?distro=desktop)
+· [Boot two CPUs](https://nozamdavid.github.io/blood-arm64/?distro=board-smp)
+· [Download the standalone site and sources](https://github.com/nozamdavid/blood-arm64/releases)
+
+- **Boot Linux in the browser.** The [standalone board](browser/README.md)
+  runs one or two virtual CPUs with 128 MiB of RAM, a 64 MiB persistent
+  ext4 disk and a [VirtIO network](net/README.md). It needs no kwemu,
+  unkernel or remote VM. The hosted demo uses Linux 6.12 and BusyBox.
+- **Run Alpine or Debian locally.** [Build the profiles](distros/README.md)
+  for upstream Linux or each distribution's stock ARM64 kernel. The Alpine
+  desktop runs a guest terminal and file manager on a Linux framebuffer.
+  Package mirror access and loopback SSH are opt-in.
+- **Save and resume a running guest.** Browser snapshots include the CPU,
+  RAM, devices and disk. Restoring runs on a private disk copy.
+  The optional [Blood JIT](jit/BOARD.md) translates hot single-CPU EL0 code
+  into WebAssembly. Kernel code runs in the interpreter.
 - **Run a program on Blood alone.** The [sum example](guest/main.blood)
   computes 39 and replays from a snapshot. The [static ELF host](standalone/README.md)
   runs musl startup, a hello program and eight upstream instruction tests

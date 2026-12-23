@@ -1,6 +1,6 @@
 namespace fullsystem
 
-// Single CPU, 64 interrupt IDs. Each of the three IRQ bitmaps spans
+// 64 interrupt IDs. Each of the three IRQ bitmaps spans
 // both 32-bit distributor banks. Keep live input levels separate from
 // software-pended interrupts so a deasserted timer cannot stick.
 priv const GICD_CTLR: u64 = 180
@@ -50,6 +50,7 @@ priv fn uart_access(mut s: [u64], offset: u64, store: bool, value: u64) -> u64 {
 
 priv fn requests(s: [u64]) -> u64 {
     let mask = s[LATCHED] | s[170]
+    if s.len() > 768 { mask |= s[176] }
     if (uart_raw(s) & s[UART + 14]) != 0 { mask |= 1 << 33 }
     mask
 }
@@ -63,7 +64,7 @@ priv fn highest_irq(s: [u64]) -> u64 {
     for id in 0..64 {
         if (mask & (1 << id)) == 0 { continue }
         let shift = (id % 4) * 8
-        if id >= 32 && ((s[TARGET + id / 4 - 8] >> shift) & 1) == 0 { continue }
+        if id >= 32 && ((s[TARGET + id / 4 - 8] >> shift) & (1 << core(s))) == 0 { continue }
         let p = (s[PRIORITY + id / 4] >> shift) & 255
         if p < priority {
             best = id
@@ -84,11 +85,14 @@ priv fn cpu_interface(mut s: [u64], offset: u64, store: bool, value: u64) -> u64
         },
         0x0c | 0x18 => {
             let id = highest_irq(s)
+            let source: u64 = if id < 16 && (s[235] & (1 << id)) != 0 { 1 } else { 0 }
             if !store && offset == 0x0c && id < 64 {
-                s[LATCHED] &= std.u64.MAX ^ (1 << id)
-                s[ACTIVE] |= 1 << id
+                let bit: u64 = 1 << id
+                if id < 16 { s[234 + source] &= ~bit }
+                if id >= 16 || ((s[234] | s[235]) & bit) == 0 { s[LATCHED] &= ~bit }
+                s[ACTIVE] |= bit
             }
-            id
+            id | (source << 10)
         },
         0x10 | 0x1000 => {
             let id = value & 1023
@@ -108,7 +112,7 @@ priv fn distributor(mut s: [u64], off: u64, mask: u64, store: bool, bits: u64) -
         if store { s[GICD_CTLR] = bits }
         return s[GICD_CTLR]
     }
-    if off == 4 { return 1 } // two banks of 32 IRQs, one CPU interface
+    if off == 4 { return if smp(s) { 0x21 } else { 1 } }
     if off == 8 { return 0x0200043b }
     if off >= 0x100 && off < 0x400 && (off & 127) < 8 {
         let slot = ENABLED + off / 256 - 1
@@ -126,12 +130,20 @@ priv fn distributor(mut s: [u64], off: u64, mask: u64, store: bool, bits: u64) -
     }
     if off == 0xf00 && store {
         let filter = (bits >> 24) & 3
-        if filter == 2 || (filter == 0 && (bits & 0x10000) != 0) {
-            s[LATCHED] |= 1 << (bits & 15)
+        let sender = core(s)
+        let bit: u64 = 1 << (bits & 15)
+        let targets = bits >> 16
+        if filter == 2 || (filter == 0 && (targets & (1 << sender)) != 0) {
+            s[LATCHED] |= bit
+            s[234 + sender] |= bit
+        }
+        if smp(s) && (filter == 1 || (filter == 0 && (targets & (1 << (sender ^ 1))) != 0)) {
+            s[PEER + LATCHED] |= bit
+            s[PEER + 234 + sender] |= bit
         }
         return 0
     }
-    if off >= 0x800 && off < 0x820 { return 0x01010101 }
+    if off >= 0x800 && off < 0x820 { return 0x01010101 << core(s) }
     if off == 0xc00 { return 0xaaaaaaaa }
     let slot = if off >= 0x400 && off < 0x440 { PRIORITY + (off - 0x400) / 4 }
         else if off >= 0x820 && off < 0x840 { TARGET + (off - 0x820) / 4 }

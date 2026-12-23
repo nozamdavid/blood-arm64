@@ -41,3 +41,8 @@ output { font-family: ui-monospace, monospace; color: #141615 }
   header { flex-wrap: wrap }
   #machine { order: 4; width: 100%; max-width: none }
 }
+a { color: inherit; text-underline-offset: 3px }
+#screen:not([hidden]) { display: grid; flex: 1; min-height: 0; place-items: center; container-type: size }
+#desktop { width: min(100cqw, 133.333cqh); height: auto; outline: none; touch-action: none }
+#desktop:focus-visible { outline: 1px solid #66e8d1; outline-offset: -1px }
+#desktop, #terminal { overscroll-behavior: contain }

@@ -112,3 +112,16 @@ PACKAGES
 JOBS="${JOBS:-4}" fullsystem/build.sh
 node fullsystem/test.mjs --native --idle
 npm --prefix browser run build:board
+.venv/bin/python verification/prove_board.py
+.venv/bin/python verification/check_board.py build/fullsystem/board.so
+node fullsystem/virtio-test.mjs --boot
+node fullsystem/virtio-test.mjs --boot --smp
+fullsystem/smp-build.sh
+node fullsystem/smp-test.mjs
+node --test net/test.mjs
+node net/boot.mjs
+node jit/build-board.mjs
+node jit/board-test.mjs
+distros/public-desktop.sh
+node distros/test.mjs public-desktop
+node browser/board-site.mjs --public

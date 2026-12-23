@@ -1,5 +1,8 @@
 # AArch64 to WebAssembly block JIT
 
+For real Linux guests, see the [Blood compiler and standalone board JIT](BOARD.md).
+The following instructions cover the separate flat-memory example.
+
 This optional JavaScript host compiles AArch64 blocks at runtime using the
 standard WebAssembly API. It shares the guest register frame with the Blood
 interpreter. The standalone Blood library has no JavaScript dependency.

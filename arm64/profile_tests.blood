@@ -1,0 +1,108 @@
+namespace arm64.tests
+
+// Vary every tag, bit 55, instruction TBI0 and the register branch operation.
+// X30 is both the branch source and BLR's link destination.
+@derive(Eq, Hash)
+priv struct BranchCase {
+    priv key: u64,
+    priv cpu: arm64.Cpu,
+    priv outcome: arm64.Outcome = .Unsupported,
+}
+
+priv fn branch_case(key: u64) -> BranchCase {
+    let c = arm64.Cpu.el0()
+    c.pc = 256
+    c.instruction_tbi = (key & 512) != 0
+    c.x[30] = ((key & 255) << 56) | ((key & 256) << 47) | 0x1234
+    BranchCase { key, cpu: move c }
+}
+
+@derive(Copy)
+priv struct BranchTags {}
+
+impl verify.Named<u64> for BranchTags {
+    fn action_name(_m: Self, key: u64) -> str { "register branch $key" }
+}
+
+impl verify.Model<BranchCase, u64> for BranchTags {
+    fn init(_m: Self, mut out: Vec<BranchCase>) { out.push(branch_case(3072)) }
+    fn actions(_m: Self, s: BranchCase, mut out: Vec<u64>) {
+        if s.key == 3072 {
+            for i in 0..3072 { out.push(i) }
+        }
+    }
+
+    fn step(_m: Self, _s: BranchCase, key: u64) -> Option<BranchCase> {
+        let s = branch_case(key)
+        let words: [u32; 3] = [0xd61f03c0, 0xd63f03c0, 0xd65f03c0]
+        s.outcome = arm64.step(mut s.cpu, words[key / 1024])
+        .Some(move s)
+    }
+
+    fn check(_m: Self, s: BranchCase, mut broken: Vec<verify.FailureId>) {
+        if s.key == 3072 { return }
+        let expected = branch_case(s.key)
+        expected.outcome = .Advanced
+        expected.cpu.counter = 1
+        expected.cpu.pc = if (s.key / 256) % 4 == 2 { 0x1234 } else { expected.cpu.x[30] }
+        if s.key / 1024 == 1 { expected.cpu.x[30] = 260 }
+        if s != expected {
+            broken.push(verify.FailureId.invariant("tags", .Custom("branch case ${s.key}")))
+        }
+    }
+}
+
+test "register branch targets obey the selected TBI0 profile for every tag" {
+    let result = verify.spec<BranchTags, BranchCase, u64>(BranchTags {}).try_explore(.{ name: "tags" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert edges == 3072
+        assert states == 3073
+    } else {
+        assert false
+    }
+}
+
+test "tagged entry PC commits on retirement only, data tags are independent" {
+    let c = arm64.Cpu.el0()
+    c.instruction_tbi = true
+    c.pc = 0xab00000000000000
+    c.x[1] = 0xcd00000000000008
+    let before = c.clone()
+    assert arm64.step(mut c, 0) == .Unsupported
+    assert arm64.step(mut c, 0xd4200000) == .Breakpoint
+    assert c == before
+    // str x0, [x1], #8 followed by ldr x2, [x1, #-8]!
+    let data: [u8; 16] = [0x20, 0x84, 0x00, 0xf8, 0x22, 0x8c, 0x5f, 0xf8, 1, 2, 3, 4, 5, 6, 7, 8]
+    let perms: [u8; 16] = [7; 16]
+    assert arm64.tick(mut c, mut data, perms, 0) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Bounds, access: .Store, address: c.x[1], width: 8,
+    } }
+    assert c == before
+    assert data[8] == 1
+    c.data_tbi = true
+    c.x[0] = 0x12345678
+    assert arm64.tick(mut c, mut data, perms, 0) == .Advanced
+    assert c.pc == 4
+    assert c.x[1] == 0xcd00000000000010
+    assert arm64.tick(mut c, mut data, perms, 0) == .Advanced
+    assert c.x[2] == c.x[0]
+    assert c.x[1] == 0xcd00000000000008
+    assert c.counter == 2
+}
+
+test "data TBI0 uses the translated address for reservations and keeps upper range tags" {
+    let c = arm64.Cpu.el0()
+    c.data_tbi = true
+    c.x[1] = 0xab80000000000008
+    let data: [u8; 16] = [0x20, 0x7c, 0x5f, 0xc8, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0]
+    let perms: [u8; 16] = [5; 16]
+    assert arm64.tick(mut c, mut data, perms, 0) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Bounds, access: .Load, address: c.x[1], width: 8,
+    } }
+    c.x[1] = 0xab00000000000008
+    assert arm64.tick(mut c, mut data, perms, 0) == .Advanced
+    assert c.x[0] == 42
+    assert c.exclusive_address == 8
+    assert c.exclusive_size == 8
+}

@@ -1,0 +1,165 @@
+namespace arm64.tests
+
+test "EL0 masks system writes and uses a deterministic pre-retirement counter" {
+    let c = arm64.Cpu.el0()
+    c.x[0] = std.u64.MAX
+    c.counter = std.u64.MAX
+    assert arm64.step(mut c, 0xd53be041) == .Advanced // mrs x1, cntvct_el0
+    assert c.x[1] == std.u64.MAX
+    assert c.counter == 0
+    assert arm64.step(mut c, 0xd51b4200) == .Advanced
+    assert c.nzcv == 0xf0000000
+    assert arm64.step(mut c, 0xd51b4400) == .Advanced
+    assert c.fpcr == 0x07c00000
+    assert arm64.step(mut c, 0xd51b4420) == .Advanced
+    assert c.fpsr == 0x0800009f
+    assert arm64.step(mut c, 0xd51bd040) == .Advanced
+    assert arm64.step(mut c, 0xd53bd041) == .Advanced
+    assert c.x[1] == std.u64.MAX
+    assert arm64.step(mut c, 0xd51bd05f) == .Advanced // msr tpidr_el0, xzr
+    assert arm64.step(mut c, 0xd53bd041) == .Advanced
+    assert c.x[1] == 0
+    assert arm64.step(mut c, 0xd53be041) == .Advanced
+    assert c.x[1] == 7
+    let before = c.clone()
+    assert arm64.step(mut c, 0xd51be040) == .Unsupported // counter is read-only
+    assert arm64.step(mut c, 0xd53b4220) == .Unsupported // DAIF
+    assert c == before
+}
+
+test "SVC retires, BRK stays at the same PC and restore replays the exit" {
+    // NOP, SVC #0x1234, BRK #0xabcd
+    let m = arm64.Machine {
+        cpu: arm64.Cpu.el0(),
+        data: [31, 32, 3, 0xd5, 0x81, 0x46, 2, 0xd4, 0xa0, 0x79, 0x35, 0xd4],
+        perms: [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+    }
+    let snapshot = m.snapshot()
+    let stop = m.run(2)
+    assert stop == arm64.Run { retired: 2, stop: .Syscall { imm: 0x1234 } }
+    assert m.cpu.pc == 8
+    assert m.cpu.counter == 2
+    let retry = snapshot.restore()
+    assert retry.run(3) == stop
+    assert retry == m
+    assert m.run(3) == arm64.Run { retired: 0, stop: .Breakpoint { imm: 0xabcd } }
+    assert m == retry
+}
+
+test "system hints, barriers and CLREX leave unrelated fields intact" {
+    let c = arm64.Cpu.el0()
+    c.exclusive_address = 128
+    c.exclusive_size = 8
+    c.exclusive_low = 23
+    let words: [u32; 5] = [0xd503205f, 0xd503245f, 0xd5033bbf, 0xd5033f9f, 0xd5033fdf]
+    for word in words { assert arm64.step(mut c, word) == .Advanced }
+    assert c.exclusive_size == 8
+    assert arm64.step(mut c, 0xd5033f5f) == .Advanced
+    let expected = arm64.Cpu.el0()
+    expected.counter = 6
+    expected.pc = 24
+    assert c == expected
+}
+
+test "data cache maintenance requires translation, IC IVAU can target unmapped memory" {
+    let c = arm64.Cpu.el0()
+    c.x[0] = 4
+    let data: [u8; 8] = [0x20, 0x7b, 0x0b, 0xd5, 0x20, 0x75, 0x0b, 0xd5]
+    let perms: [u8; 8] = [4; 8]
+    let before = c.clone()
+    assert arm64.tick(mut c, mut data, perms, 0) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Permission, access: .Load, address: 4, width: 1,
+    } }
+    assert c == before
+    perms[4] = 5
+    assert arm64.tick(mut c, mut data, perms, 0) == .Advanced
+    c.x[0] = std.u64.MAX
+    assert arm64.tick(mut c, mut data, perms, 0) == .Advanced
+    assert c.counter == 2
+}
+
+// Full DC ZVA block with a sentinel on each side. The instruction lives
+// in the previous block so successful zeroing cannot affect its own fetch.
+@derive(Eq, Hash)
+priv struct ZeroCase {
+    priv key: u64,
+    priv cpu: arm64.Cpu,
+    priv bytes: [u8; 129] = [0xa5; 129],
+    priv outcome: arm64.Tick = .InvalidMap,
+}
+
+priv fn zero_case(key: u64) -> ZeroCase {
+    let s = ZeroCase { key, cpu: arm64.Cpu.el0() }
+    s.bytes[0] = 0x20
+    s.bytes[1] = 0x74
+    s.bytes[2] = 0x0b
+    s.bytes[3] = 0xd5
+    s.cpu.x[0] = 64 + key / 65
+    s
+}
+
+@derive(Copy)
+priv struct ZeroModel {}
+
+impl verify.Named<u64> for ZeroModel {
+    fn action_name(_m: Self, key: u64) -> str { "DC ZVA $key" }
+}
+
+impl verify.Model<ZeroCase, u64> for ZeroModel {
+    fn init(_m: Self, mut out: Vec<ZeroCase>) { out.push(zero_case(4160)) }
+    fn actions(_m: Self, s: ZeroCase, mut out: Vec<u64>) {
+        if s.key == 4160 {
+            for i in 0..4160 { out.push(i) }
+        }
+    }
+
+    fn step(_m: Self, _s: ZeroCase, key: u64) -> Option<ZeroCase> {
+        let s = zero_case(key)
+        let perms: [u8; 129] = [6; 129]
+        if key % 65 < 64 { perms[64 + key % 65] = 4 }
+        s.outcome = arm64.tick(mut s.cpu, mut s.bytes, perms, 0)
+        .Some(move s)
+    }
+
+    fn check(_m: Self, s: ZeroCase, mut broken: Vec<verify.FailureId>) {
+        if s.key == 4160 { return }
+        let expected = zero_case(s.key)
+        if s.key % 65 == 64 {
+            for i in 64..128 { expected.bytes[i] = 0 }
+            expected.cpu.pc = 4
+            expected.cpu.counter = 1
+            expected.outcome = .Advanced
+        } else {
+            expected.outcome = .Faulted { fault: arm64.Fault {
+                kind: .Permission, access: .Store, address: 64, width: 64,
+            } }
+        }
+        if s != expected {
+            broken.push(verify.FailureId.invariant("cache", .Custom("DC ZVA case ${s.key}")))
+        }
+    }
+}
+
+test "DC ZVA atomically zeroes the containing block for every offset and one-byte denial" {
+    let result = verify.spec<ZeroModel, ZeroCase, u64>(ZeroModel {}).try_explore(.{ name: "cache" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert edges == 4160
+        assert states == 4161
+    } else {
+        assert false
+    }
+}
+
+test "the kwemu EL0 ID selector space includes zero-valued CRm 8 through 15" {
+    let c = arm64.Cpu.el0()
+    c.isa = 0x3ff
+    assert arm64.step(mut c, 0xd5380600) == .Advanced
+    assert c.x[0] == 0x100100212120
+    assert arm64.step(mut c, 0xd5380620) == .Advanced
+    assert c.x[0] == 0x1000
+    assert arm64.step(mut c, 0xd5380800) == .Advanced
+    assert c.x[0] == 0
+    assert arm64.step(mut c, 0xd5380fe0) == .Advanced
+    assert arm64.step(mut c, 0xd5380100) == .Unsupported
+}

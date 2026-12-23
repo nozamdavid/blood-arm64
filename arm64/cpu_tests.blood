@@ -1,0 +1,106 @@
+namespace arm64
+
+test "ADD X1, X0, #1 wraps without changing flags" {
+    let cpu = Cpu { nzcv: 0x90000000 }
+    cpu.x[0] = std.u64.MAX
+    cpu.x[1] = 17
+    assert step(mut cpu, 0x91000401) == .Advanced
+    assert cpu.x[0] == std.u64.MAX
+    assert cpu.x[1] == 0
+    assert cpu.pc == 4
+    assert cpu.nzcv == 0x90000000
+}
+
+test "WSP source and destination, shifted maximum and PC wrap" {
+    let cpu = Cpu { pc: 0xfffffffffffffffc, sp: 0x12345678ffffffff }
+    // add wsp, wsp, #4095, lsl #12
+    assert step(mut cpu, 0x117fffff) == .Advanced
+    assert cpu.sp == 0x00ffefff
+    assert cpu.pc == 0
+    // sub w30, wsp, #4095, lsl #12
+    assert step(mut cpu, 0x517ffffe) == .Advanced
+    assert cpu.x[30] == 0xffffffff
+    assert cpu.sp == 0x00ffefff
+    assert cpu.pc == 4
+}
+
+test "CMP and CMN read SP but discard the result" {
+    let cpu = Cpu { sp: std.u64.MAX }
+    assert step(mut cpu, 0xb10007ff) == .Advanced // cmn sp, #1
+    assert cpu.nzcv == 0x60000000 // Z C
+    assert cpu.sp == std.u64.MAX
+    assert step(mut cpu, 0x710003ff) == .Advanced // cmp wsp, #0
+    assert cpu.nzcv == 0xa0000000 // N C
+    assert cpu.sp == std.u64.MAX
+}
+
+test "ADDS and SUBS distinguish signed overflow from unsigned carry" {
+    let cpu = Cpu {}
+    cpu.x[0] = 0x7fffffffffffffff
+    assert step(mut cpu, 0xb1000400) == .Advanced // adds x0, x0, #1
+    assert cpu.x[0] == 0x8000000000000000
+    assert cpu.nzcv == 0x90000000 // N V
+    assert step(mut cpu, 0xf1000400) == .Advanced // subs x0, x0, #1
+    assert cpu.x[0] == 0x7fffffffffffffff
+    assert cpu.nzcv == 0x30000000 // C V
+    assert step(mut cpu, 0x31000400) == .Advanced // adds w0, w0, #1
+    assert cpu.x[0] == 0
+    assert cpu.nzcv == 0x60000000 // Z C
+    assert step(mut cpu, 0x71000400) == .Advanced // subs w0, w0, #1
+    assert cpu.x[0] == 0xffffffff
+    assert cpu.nzcv == 0x80000000 // N
+}
+
+test "W arithmetic ignores the high half when detecting overflow and borrow" {
+    let cpu = Cpu {}
+    cpu.x[0] = 0xffffffff7fffffff
+    assert step(mut cpu, 0x31000400) == .Advanced
+    assert cpu.x[0] == 0x80000000
+    assert cpu.nzcv == 0x90000000
+    assert step(mut cpu, 0x71000400) == .Advanced
+    assert cpu.x[0] == 0x7fffffff
+    assert cpu.nzcv == 0x30000000
+    cpu.x[0] = 0x100000000
+    assert step(mut cpu, 0x71000400) == .Advanced
+    assert cpu.nzcv == 0x80000000
+}
+
+test "subtracting from zero wraps, and a zero immediate preserves the value" {
+    let cpu = Cpu { sp: 0, nzcv: 0xf0000000 }
+    assert step(mut cpu, 0xd10007ff) == .Advanced // sub sp, sp, #1
+    assert cpu.sp == std.u64.MAX
+    assert step(mut cpu, 0x910003fe) == .Advanced // mov x30, sp
+    assert cpu.x[30] == std.u64.MAX
+    assert cpu.nzcv == 0xf0000000
+}
+
+test "unsupported words leave every field unchanged and can be retried" {
+    let before = Cpu { pc: 0x8000, sp: 0x1000, nzcv: 0xb0000000 }
+    for i in 0..31 { before.x[i] = 42 + i }
+    let cpu = before.clone()
+    let words: [u32; 6] = [
+        0, 0xffffffff, 0xd50330ff, // unallocated words and SB
+        0x91800000, 0x8bc10000, 0xd4000001, // ADDG, reserved ADD shift, SVC
+    ]
+    for word in words {
+        assert step(mut cpu, word) == .Unsupported
+        assert cpu == before
+    }
+    // Sweep all six-bit prefixes. Only BICS, ADRP, SUBS immediate and MOVK
+    // match these particular remaining bits, all with Rd=31.
+    for field in 0..64 {
+        let word: u32 = 0xe07fffff | (field.to_u32() << 23)
+        if field == 20 || field == 21 || field == 32 || field == 33 || field == 34 || field == 37 {
+            let probe = before.clone()
+            assert step(mut probe, word) == .Advanced
+            assert probe.sp == before.sp
+            assert probe.pc == before.pc + 4
+        } else {
+            assert step(mut cpu, word) == .Unsupported
+            assert cpu == before
+        }
+    }
+    assert step(mut cpu, 0x91000401) == .Advanced
+    assert cpu.pc == 0x8004
+    assert cpu.x[1] == 43
+}

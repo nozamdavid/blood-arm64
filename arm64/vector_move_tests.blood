@@ -1,0 +1,255 @@
+namespace arm64.tests
+
+// Use the full register file for the checks, including X/SP and flags.
+priv fn vm_fixture() -> arm64.Cpu {
+    let cpu = arm64.Cpu.el0()
+    cpu.sp = 16
+    cpu.nzcv = 0xb0000000
+    for i in 0..64 { cpu.v[i] = (i + 1) * 0x0101010101010101 }
+    cpu
+}
+
+test "vector move rejects unallocated neighbours before changing state" {
+    let reserved: [u32; 10] = [
+        0x0e000400, 0x0e100400, // imm5 has no size bit
+        0x0e080400, 0x2e010400, // DUP .1d and INS with Q=0
+        0x0e400000, 0x2e004000, // TBL op2 and EXT out of range
+        0x0e000800, 0x0ec01800, // reserved permute and UZP1 .1d
+        0x0f000c00, 0x2f00f400, // o2 and FMOV .1d
+    ]
+    let before = vm_fixture()
+    let cpu = before.clone()
+    for word in reserved {
+        assert arm64.step(mut cpu, word) == .Unsupported
+        assert cpu == before
+    }
+    cpu.extended = false
+    let legacy = cpu.clone()
+    assert arm64.step(mut cpu, 0x4e201c00) == .Unsupported
+    assert cpu == legacy
+}
+
+test "vector transfers reject reserved forms, truncation, and restricted state" {
+    let reserved: [u32; 6] = [
+        0x0c200000, 0x0c010000, // multiple R=1, nonzero Rm without post-index
+        0x0c000c00, 0x0c001000, // ST4 .1d, unallocated opcode
+        0x0d00c000, 0x0d409400, // ST1R, LD1.d with S=1
+    ]
+    let cpu = vm_fixture()
+    let data: [u8; 79] = [0; 79]
+    let perms: [u8; 79] = [7; 79]
+    for word in reserved {
+        for i in 0..4 { data[i] = (word >> (8 * i.to_u32())).to_u8() }
+        let before = data
+        assert arm64.tick(mut cpu, mut data, perms, 0) == arm64.Tick.Unsupported { word }
+        assert cpu == vm_fixture()
+        assert data == before
+    }
+    let store: u32 = 0x4c9f03ff
+    for i in 0..4 { data[i] = (store >> (8 * i.to_u32())).to_u8() }
+    let before = data
+    assert arm64.tick(mut cpu, mut data, perms, 0) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Bounds, access: .Store, address: 16, width: 64,
+    } }
+    assert cpu == vm_fixture()
+    cpu.extended = false
+    let legacy = cpu.clone()
+    assert arm64.tick(mut cpu, mut data, perms, 0) == arm64.Tick.Unsupported { word: store }
+    assert cpu == legacy
+    assert data == before
+}
+
+test "INS reads aliased lanes first and SMOV truncates to W after extending" {
+    let cpu = vm_fixture()
+    cpu.v[1] = 0x8100000000000000
+    assert arm64.step(mut cpu, 0x6e017c00) == .Advanced // ins v0.b[0], v0.b[15]
+    assert cpu.v[0] == 0x0101010101010181
+    assert cpu.v[1] == 0x8100000000000000
+    assert arm64.step(mut cpu, 0x0e012c01) == .Advanced // smov w1, v0.b[0]
+    assert cpu.x[1] == 0xffffff81
+    assert arm64.step(mut cpu, 0x4e012c1f) == .Advanced // smov xzr, v0.b[0]
+    assert cpu.sp == 16
+    assert cpu.counter == 3
+}
+
+// One root, then LD4 or ST4 with a single denied byte or no denial.
+// V31..V2 cross the end of the register file. SP writeback is observable.
+@derive(Eq, Hash)
+priv struct VmState {
+    priv cpu: arm64.Cpu,
+    priv data: [u8; 80] = [0; 80],
+    priv outcome: arm64.Tick = .InvalidMap,
+    priv action: Option<u64> = .None,
+}
+
+@derive(Copy)
+priv struct VmIsolation {}
+
+impl verify.Named<u64> for VmIsolation {
+    fn action_name(_m: Self, a: u64) -> str { "structure case $a" }
+}
+
+priv fn vm_transfer_fixture(a: u64) -> VmState {
+    let s = VmState { cpu: vm_fixture(), action: .Some(a) }
+    s.data[0] = 0xff
+    s.data[1] = 0x03
+    s.data[2] = if a < 65 { 0x9f } else { 0xdf }
+    s.data[3] = 0x4c
+    for i in 16..80 { s.data[i] = (128 + i).to_u8() }
+    s
+}
+
+impl verify.Model<VmState, u64> for VmIsolation {
+    fn init(_m: Self, mut out: Vec<VmState>) { out.push(VmState { cpu: vm_fixture() }) }
+    fn actions(_m: Self, s: VmState, mut out: Vec<u64>) {
+        if s.action is .None { for i in 0..130 { out.push(i) } }
+    }
+    fn step(_m: Self, _s: VmState, a: u64) -> Option<VmState> {
+        let next = vm_transfer_fixture(a)
+        let perms: [u8; 80] = [7; 80]
+        if a % 65 != 64 { perms[16 + a % 65] = if a < 65 { 5 } else { 6 } }
+        next.outcome = arm64.tick(mut next.cpu, mut next.data, perms, 0)
+        .Some(move next)
+    }
+    fn check(_m: Self, s: VmState, mut broken: Vec<verify.FailureId>) {
+        let .Some(a) = s.action else { return }
+        let expected = vm_transfer_fixture(a)
+        if a % 65 != 64 {
+            let access: arm64.Access = if a < 65 { .Store } else { .Load }
+            expected.outcome = .Faulted { fault: arm64.Fault {
+                kind: .Permission, access, address: 16, width: 64,
+            } }
+        } else {
+            expected.outcome = .Advanced
+            expected.cpu.sp = 80
+            expected.cpu.pc = 4
+            expected.cpu.counter = 1
+            // Independently enumerate the 64 memory bytes in linear order.
+            for i in 0..64 {
+                let half = ((i % 4 + 31) % 32) * 2 + i / 32
+                if a < 65 {
+                    expected.data[16 + i] = (half + 1).to_u8()
+                } else {
+                    if i % 32 < 4 { expected.cpu.v[half] = 0 }
+                    expected.cpu.v[half] |= (144 + i) << ((i / 4 % 8) * 8)
+                }
+            }
+        }
+        if s != expected {
+            broken.push(verify.FailureId.invariant("vm isolation", .Custom("structure case $a")))
+        }
+    }
+}
+
+test "LD4 and ST4 preserve SP, registers and memory on every single byte denial" {
+    let spec = verify.spec<VmIsolation, VmState, u64>(VmIsolation {})
+    let result = spec.try_explore(.{ name: "structure isolation" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states == 131 && edges == 130 && depth == 1
+    } else { assert false }
+}
+
+// TBL/TBX V2, {V31, ...}, V2. The index vector aliases the destination
+// and, for the four-register case, the last table register as well.
+@derive(Eq, Hash)
+priv struct VmLookupState {
+    priv cpu: arm64.Cpu,
+    priv action: Option<u64> = .None,
+    priv outcome: arm64.Outcome = .Unsupported,
+}
+
+priv fn vm_lookup_fixture(start: u64) -> arm64.Cpu {
+    let cpu = vm_fixture()
+    for i in 0..8 {
+        let half: u64 = 0
+        for j in 0..8 {
+            let at = i * 8 + j
+            let byte = if at < 48 { 64 + at } else { (start + at - 48) % 256 }
+            half |= byte << (8 * j)
+        }
+        cpu.v[(62 + i) % 64] = half
+    }
+    cpu
+}
+
+@derive(Copy)
+priv struct VmLookup {}
+
+impl verify.Named<u64> for VmLookup {
+    fn action_name(_m: Self, a: u64) -> str { "lookup $a" }
+}
+
+impl verify.Model<VmLookupState, u64> for VmLookup {
+    fn init(_m: Self, mut out: Vec<VmLookupState>) {
+        out.push(VmLookupState { cpu: vm_fixture() })
+    }
+
+    fn actions(_m: Self, s: VmLookupState, mut out: Vec<u64>) {
+        if s.action is .None { for i in 0..4096 { out.push(i) } }
+    }
+
+    fn step(_m: Self, _s: VmLookupState, a: u64) -> Option<VmLookupState> {
+        let cpu = vm_lookup_fixture(a % 256)
+        let word = 0x0e0203e2 | ((a.to_u32() & 0x700) << 4) | ((a.to_u32() & 0x800) << 19)
+        let outcome = arm64.step(mut cpu, word)
+        .Some(VmLookupState { cpu: move cpu, action: .Some(a), outcome })
+    }
+
+    fn check(_m: Self, s: VmLookupState, mut broken: Vec<verify.FailureId>) {
+        let .Some(a) = s.action else { return }
+        let start = a % 256
+        let retain = (a / 256) % 2 == 1
+        let size = (a / 512 % 4 + 1) * 16
+        let count: u64 = if a < 2048 { 8 } else { 16 }
+        let expected = vm_lookup_fixture(start)
+        expected.pc = 4
+        expected.counter = 1
+        expected.v[4] = 0
+        expected.v[5] = 0
+        for i in 0..count {
+            let index = (start + i) % 256
+            let byte: u64 = 0
+            if index < size {
+                byte = if index < 48 { 64 + index } else { (start + index - 48) % 256 }
+            } else if retain { byte = index }
+            expected.v[4 + i / 8] |= byte << (8 * (i % 8))
+        }
+        if s.outcome != .Advanced || s.cpu != expected {
+            broken.push(verify.FailureId.invariant("vm lookup", .Custom("lookup case $a")))
+        }
+    }
+}
+
+test "TBL and TBX exhaust byte indices, table sizes and Q with overlapping operands" {
+    let spec = verify.spec<VmLookup, VmLookupState, u64>(VmLookup {})
+    let result = spec.try_explore(.{ name: "table lookup" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states == 4097 && edges == 4096 && depth == 1
+    } else { assert false }
+}
+
+test "structure alignment uses the element width only in strict mode" {
+    // ld1 {v0.4s}, [x0], #16
+    let bytes: [u8; 24] = [0; 24]
+    bytes[1] = 0x78
+    bytes[2] = 0xdf
+    bytes[3] = 0x4c
+    let perms: [u8; 24] = [7; 24]
+    let cpu = arm64.Cpu { strict: true }
+    cpu.x[0] = 5
+    let before = cpu.clone()
+    assert arm64.tick(mut cpu, mut bytes, perms, 0) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Alignment, address: 5, width: 4, access: .Load,
+    } }
+    assert cpu == before
+    cpu.x[0] = 4
+    assert arm64.tick(mut cpu, mut bytes, perms, 0) == .Advanced
+    assert cpu.x[0] == 20
+    cpu.pc = 0
+    cpu.strict = false
+    cpu.x[0] = 5
+    assert arm64.tick(mut cpu, mut bytes, perms, 0) == .Advanced
+    assert cpu.x[0] == 21
+}

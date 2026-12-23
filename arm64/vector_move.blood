@@ -1,0 +1,172 @@
+namespace arm64
+
+priv fn vm_repeat(value: u64, bits: u64) -> u64 {
+    let mask = lane_mask(bits)
+    (value & mask) * (std.u64.MAX / mask)
+}
+
+priv fn vm_fill(mut cpu: Cpu, reg: u64, q: bool, value: u64) {
+    cpu.v[reg * 2] = value
+    cpu.v[reg * 2 + 1] = if q { value } else { 0 }
+}
+
+priv fn vm_copy(mut cpu: Cpu, w: u64, q: bool, n: u64, d: u64) -> bool {
+    let imm5 = (w >> 16) & 31
+    let imm4 = (w >> 11) & 15
+    if (imm5 & 15) == 0 { return false }
+    // Lowest set bit selects the element width in bytes.
+    let width = imm5 & (32 - imm5)
+    let bits = width * 8
+    let index = imm5 / (2 * width)
+    let from_lane = lane(cpu, n, bits, index)
+    let from_reg: u64 = if n == 31 { 0 } else { cpu.x[n] }
+    let element = (w & 0x20000000) != 0
+    if (w & 0x10000000) != 0 {
+        if element || imm4 != 0 { return false }
+        vm_fill(mut cpu, d, false, from_lane)
+    } else if element {
+        if !q { return false }
+        let value = lane(cpu, n, bits, imm4 / width)
+        set_lane(mut cpu, d, bits, index, value)
+    } else if imm4 <= 1 {
+        if !q && bits == 64 { return false }
+        let value = if imm4 == 0 { from_lane } else { from_reg }
+        vm_fill(mut cpu, d, q, vm_repeat(value, bits))
+    } else if imm4 == 3 {
+        if !q { return false }
+        set_lane(mut cpu, d, bits, index, from_reg)
+    } else if imm4 == 5 || imm4 == 7 {
+        let value = from_lane
+        if imm4 == 5 {
+            if bits == 64 || (!q && bits == 32) { return false }
+            value = signed_lane(value, bits).to_u64()
+            if !q { value &= 0xffffffff }
+        } else if q != (bits == 64) { return false }
+        if d != 31 { cpu.x[d] = value }
+    } else { return false }
+    true
+}
+
+// Construct one half of a modified immediate, including IEEE exponent
+// expansion for vector FMOV. No floating-point arithmetic is involved.
+priv fn vm_constant(mode: u64, op: bool, imm: u64) -> u64 {
+    if mode < 8 { return vm_repeat(imm << (8 * (mode / 2)), 32) }
+    if mode < 12 { return vm_repeat(imm << (8 * ((mode - 8) / 2)), 16) }
+    if mode < 14 {
+        let shift = 8 * (mode - 11)
+        return vm_repeat((imm << shift) | ((1 << shift) - 1), 32)
+    }
+    if mode == 14 {
+        if !op { return vm_repeat(imm, 8) }
+        let out: u64 = 0
+        for i in 0..8 { out |= (((imm >> i) & 1) * 255) << (8 * i) }
+        return out
+    }
+    let sign = imm >> 7
+    let low = imm & 63
+    if op {
+        let exponent: u64 = if (imm & 64) == 0 { 0x100 } else { 0xff }
+        return (sign << 63) | (exponent << 54) | (low << 48)
+    }
+    let exponent: u64 = if (imm & 64) == 0 { 32 } else { 31 }
+    vm_repeat((sign << 31) | (exponent << 25) | (low << 19), 32)
+}
+
+priv fn vm_immediate(mut cpu: Cpu, w: u64, q: bool, d: u64) -> bool {
+    let mode = (w >> 12) & 15
+    let op = (w & 0x20000000) != 0
+    if (w & 0x800) != 0 || (mode == 15 && op && !q) { return false }
+    let imm = ((w >> 11) & 0xe0) | ((w >> 5) & 31)
+    let value = vm_constant(mode, op, imm)
+    if op && mode < 14 { value ^= std.u64.MAX }
+    if mode < 12 && (mode & 1) != 0 {
+        for i in 0..2 {
+            let at = 2 * d + i
+            if op { cpu.v[at] &= value } else { cpu.v[at] |= value }
+        }
+        if !q { cpu.v[2 * d + 1] = 0 }
+    } else {
+        vm_fill(mut cpu, d, q, value)
+    }
+    true
+}
+
+priv fn vm_logic(op: u64, a: u64, b: u64, old: u64) -> u64 {
+    match op {
+        0 => a & b,
+        1 => a & (b ^ std.u64.MAX),
+        2 => a | b,
+        3 => a | (b ^ std.u64.MAX),
+        4 => a ^ b,
+        5 => (a & old) | (b & (old ^ std.u64.MAX)),
+        6 => (a & b) | (old & (b ^ std.u64.MAX)),
+        _ => (old & b) | (a & (b ^ std.u64.MAX)),
+    }
+}
+
+// Read all source lanes before committing either half. TBL/TBX may use
+// their own destination both as an index vector and as part of the table.
+priv fn vm_shuffle(mut cpu: Cpu, w: u64, q: bool, n: u64, m: u64, d: u64) -> bool {
+    let take = (w & 0x20000000) != 0
+    let permute = !take && (w & 0x800) != 0
+    let size = (w >> 22) & 3
+    let bits: u64 = 8 << size
+    let count: u64 = (if q { 128 } else { 64 }) / bits
+    let pos = (w >> 11) & 15
+    let op = (w >> 12) & 3
+    let part = (w >> 14) & 1
+    if permute {
+        if op == 0 || count == 1 { return false }
+    } else if size != 0 || (take && pos >= count) { return false }
+    let result: [u64; 2] = [0; 2]
+    for i in 0..count {
+        let value: u64 = 0
+        if permute || take {
+            // Index the conceptual concatenation of the active parts of Vn, Vm.
+            let index = if take { i + pos } else {
+                match op {
+                    1 => 2 * i + part,
+                    2 => (i % 2) * count + (i / 2) * 2 + part,
+                    _ => (i % 2) * count + (i + part * count) / 2,
+                }
+            }
+            value = lane(cpu, if index < count { n } else { m }, bits, index % count)
+        } else {
+            let index = lane(cpu, m, 8, i)
+            let registers = ((w >> 13) & 3) + 1
+            if index < registers * 16 {
+                value = lane(cpu, (n + index / 16) % 32, 8, index % 16)
+            } else if (w & 0x1000) != 0 {
+                value = lane(cpu, d, 8, i)
+            }
+        }
+        result[i * bits / 64] |= value << (i * bits % 64)
+    }
+    cpu.v[2 * d] = result[0]
+    cpu.v[2 * d + 1] = result[1]
+    true
+}
+
+priv fn vector_move(mut cpu: Cpu, word: u32) -> Outcome {
+    let w = word.to_u64()
+    let q = (w & 0x40000000) != 0
+    let d = w & 31
+    let n = (w >> 5) & 31
+    let m = (w >> 16) & 31
+    if (w & 0xdfe08400) == 0x5e000400 || (w & 0x9fe08400) == 0x0e000400 {
+        if !vm_copy(mut cpu, w, q, n, d) { return .Unsupported }
+    } else if (w & 0x9ff80400) == 0x0f000400 {
+        if !vm_immediate(mut cpu, w, q, d) { return .Unsupported }
+    } else if (w & 0x9f20fc00) == 0x0e201c00 {
+        let op = ((w >> 27) & 4) | ((w >> 22) & 3)
+        for i in 0..2 {
+            let at = 2 * d + i
+            cpu.v[at] = vm_logic(op, cpu.v[2 * n + i], cpu.v[2 * m + i], cpu.v[at])
+        }
+        if !q { cpu.v[2 * d + 1] = 0 }
+    } else if (w & 0xbf208400) == 0x0e000000 || (w & 0xbf208400) == 0x2e000000 {
+        if !vm_shuffle(mut cpu, w, q, n, m, d) { return .Unsupported }
+    } else { return .Unsupported }
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}

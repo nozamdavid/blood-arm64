@@ -1,0 +1,142 @@
+# Linux console in a browser
+
+This boots unkernel's WebAssembly Linux kernel and BusyBox initramfs locally.
+Blood is the only AArch64 execution engine. The kernel is unkernel's Linux
+port compiled to Wasm. All ARM64 userspace code, including init, BusyBox
+and additional ELFs, runs on the [Blood CPU](../linuxcpu/run.blood).
+The CPU implements EL0. It does not boot a privileged ARM kernel image.
+
+The host serves static files. Linux, the terminal and the CPU run in the tab.
+The guest has one CPU and 256 MiB of RAM. A restart discards changes.
+There is no attached distro disk or configured guest network.
+
+## Run
+
+Use the [root toolchain](../README.md#quick-start) with Blood 0.0.19,
+Clang, wasm-ld and ld.lld 21, Node 24, npm and a Chromium browser with
+WebAssembly JSPI. Run from the repository root.
+
+```sh
+npm --prefix browser ci --ignore-scripts
+npm --prefix browser run build
+npm --prefix browser test
+npm --prefix browser start
+```
+
+Open [the console](http://localhost:4179/) and wait for `base ~ #`. The
+server binds to loopback. Set `PORT` to change the port. The build looks
+for the compiler in `.toolchain` and on `PATH`. Rebuild after changing the
+interpreter, adapter or UI.
+
+```sh
+uname -smr
+seq 10 | awk '{n+=$1} END{print n}'
+echo browser-ok > /tmp/roundtrip
+cat /tmp/roundtrip
+```
+
+The pinned image reports `Linux 7.3.8+ aarch64`. The pipeline prints 55.
+Use **Power off** to halt the guest and **Restart** to boot a fresh one.
+
+## What runs in the tab
+
+- [The build](build.mjs) pins the kernel and SDK by SHA-256 from
+  `unkernel@0.3.0-261211-8c60aa6`. [The kernel adapter](kernel.mjs) replaces
+  `kw_run` with a required import, removes 1,277 Zig engine functions, 1,027
+  indirect table entries, the JIT imports, snapshot resume and the SMP
+  patch. It replaces inlined CPU initialization and retains Linux's HWCAP,
+  IRQ and address-space setup. The original initramfs and command line
+  are checked byte for byte. The transformation depends on this exact build.
+- The [Blood run loop](../linuxcpu/run.blood) handles instruction fetch,
+  loads and stores, atomics, register state, budget, interrupts, faults,
+  syscalls and debug traps. Linux handles the resulting events. For
+  example, on a missing page Linux can install a mapping and retry the
+  instruction. [Blood's walker](../linuxcpu/mmu.blood) reads the kernel's
+  four-level Sv48-format tables. Each call starts with fresh translations
+  and an empty exclusive monitor.
+- [Four Wasm primitives](ram.wat) let Blood access the kernel's linear RAM
+  while keeping the interpreter's own stack and heap separate.
+  [JavaScript](site/dispatch.mjs) connects the modules, checks retirement
+  accounting and reports event counters. It implements no ARM instructions.
+- The server exposes only `build/browser/blood/`. The upstream licenses
+  and notices are under `notices/`. Neither the npm install nor the
+  upstream Git checkout is patched. Snapshots from the hybrid VM are
+  incompatible. This build fixes the ISA profile at `0x3ff`.
+
+## Verify the boot
+
+[The Node test](test.mjs) uses the same kernel, CPU and RAM bridge as the
+browser. A negative control deliberately disables the CPU. The expected
+trap before the shell confirms there is no fallback. A fresh boot checks
+file I/O, gzip, page faults and poweroff. It runs [an AArch64 ELF](profile.S)
+that uses a tagged indirect branch, FJCVTZS, SDOT and LDAPR, then exits
+with 42. Two additional invocations intentionally request an illegal
+instruction and a breakpoint. Linux delivers SIGILL and SIGTRAP to those
+children and the shell continues.
+
+For a longer interactive test, expect `roundtrip-ok` and `8390656` from
+these commands.
+
+```sh
+seq 4096 > /tmp/list
+gzip -c /tmp/list > /tmp/list.gz
+gzip -dc /tmp/list.gz | cmp - /tmp/list && echo roundtrip-ok
+awk '{s+=$1} END{print s}' /tmp/list
+```
+
+## Optional comparisons
+
+The normal build and boot need no reference interpreter. For broader
+validation first run [the root tests](../README.md#native-wasm-and-independent-checks)
+with an unkernel checkout. These generate the eight guest ELFs, reference
+outputs and flat-memory Wasm. With GNU cpio available, run
+
+```sh
+npm --prefix browser run test:guests
+```
+
+[The suite](suite.mjs) appends the binaries and expected output files to an
+in-memory copy of the initramfs. Linux runs each program on the Blood CPU.
+All eight exited successfully and matched their expected stdout byte for
+byte. The reference engine never runs inside that VM.
+
+For the previous hybrid and register lockstep tests, run
+`npm --prefix browser run test:reference`. That explicit test builds a
+separate kernel under `build/browser/reference/`. The live console has
+no option to switch to it. The former `?audit=1` URL now boots Blood only.
+
+### Replay single instructions
+
+Follow the [coverage prerequisites](../coverage/README.md). Python obtains
+expected results from native kwemu. The default profile tests the standalone
+flat-memory ABI in `build/arm64.wasm`. The `--browser` runs use the
+[actual Linux CPU and RAM bridge](replay.mjs) with an in-memory page table,
+a one-instruction budget and no kernel. Each checks exit class, the 800-byte
+task frame, retirement count, page tables and 12 KiB of mapped RAM.
+
+```sh
+coverage/build.sh /path/to/unkernel
+python3 browser/inventory.py
+python3 browser/inventory.py --edges --memory edge --fpcr 0x03400000 --seed 321
+coverage/new-oracle.sh
+python3 browser/inventory.py --browser --dense --seed 789
+python3 browser/inventory.py --browser --dense --edges --memory unaligned --fpcr 0x7c00000 --seed 502
+```
+
+The default reference is a406e9d with mask `0xff`. Use `--baseline` to
+disable extensions. The browser profile uses 8c60aa6 with mask `0x3ff`
+and instruction top-byte ignore enabled. This adds JSCVT, DotProd, LDAPR and indirect branch
+cases. Linux ignores the top byte of a branch target when bit 55 is clear.
+The reference keeps data address tags. Its build downloads a pinned
+source archive on first use. The dense option includes every LLVM-decoded
+probe from the [field sweep](../coverage/sweep.py) before sampling.
+Replay a browser input with `node browser/inventory.mjs --browser`.
+Omit the flag for a flat-memory input.
+Inspect `build/browser/inventory-gaps.tsv` for differences.
+
+With the pinned tools, the two dense runs each covered 103,318 distinct
+instruction words. Seed 789 produced 96,579 retirements, 465 illegal
+encodings, 6,144 faults and 130 breakpoints. Seed 502 produced 92,926
+retirements, 465 illegal encodings, 9,797 faults and 130 breakpoints.
+Both runs matched kwemu in every case. The runs reuse the same words with
+different input states. The results only establish agreement on these inputs.

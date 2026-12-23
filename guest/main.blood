@@ -1,0 +1,45 @@
+namespace guest
+
+// Supply all external inputs once, then run with no host services.
+priv fn sum_machine(code: [u8]) -> arm64.Machine {
+    let m = arm64.Machine { base: 0x10000, cpu: arm64.Cpu { pc: 0x10000 } }
+    m.cpu.x[0] = 0x20000
+    m.cpu.x[1] = 5
+    m.cpu.x[2] = 0x20100
+    m.data = std.bytes.Bytes.zeroed(0x10108).into_vec()
+    m.perms = std.bytes.Bytes.zeroed(0x10108).into_vec()
+    for i in 0..code.len() {
+        m.data[i] = code[i]
+        m.perms[i] = arm64.EXECUTE
+    }
+    let input: [u8; 5] = [3, 5, 7, 11, 13]
+    for i in 0..input.len() { m.data[0x10000 + 4 * i] = input[i] }
+    for i in 0x10000..0x10014 { m.perms[i] = arm64.READ }
+    for i in 0x10100..0x10108 { m.perms[i] = arm64.WRITE }
+    m
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let code = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("guest/sum.bin", mut code) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        if code.len() != 36 { return 2 }
+        let m = sum_machine(code.view_of())
+        if m.run(12).retired != 12 { return 3 }
+        let image = m.snapshot()
+        let end = m.run(100)
+        let expected = arm64.Run { retired: 16, stop: .Unsupported { word: 0xd4000001 } }
+        if end != expected || m.cpu.pc != 0x10020 { return 4 }
+        let replay = image.restore()
+        if replay.run(100) != end || replay != m { return 5 }
+        let reader = std.bytes.Reader.new(m.data[0x10100..])
+        let .Some(value) = reader.u64_le() else { return 6 }
+        if value != 39 { return 7 }
+        std.sys.Stdio.write_out("sum=$value retired=28 stop=SVC replay=identical\n") catch {
+            std.sys.IoError { .. } => return 8,
+        }
+    }
+    0
+}

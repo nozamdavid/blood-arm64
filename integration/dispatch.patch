@@ -1,0 +1,32 @@
+--- a/src/a64/run.zig
++++ b/src/a64/run.zig
+@@ -58,6 +58,11 @@
+ /// The reference loop: decode and execute one instruction at a time. It
+ /// polls *irq_pending after every taken branch and every 64 instructions.
+ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
++    return walk(cpu, regs, false);
++}
++
++fn walk(cpu: *Cpu, regs: *Regs, comptime hybrid: bool) u32 {
++    const step = if (hybrid) @import("blood.zig").step else decode.step;
+     const start = cpu.budget;
+     var left = start;
+     defer {
+@@ -72,7 +77,7 @@
+     while (true) {
+         if (left == 0) return tier.stopEvent(cpu, .budget, .budget, 0);
+         if (regs.pc & 3 != 0) return event(cpu, .misaligned, 0, regs.pc, 0);
+-        const e = decode.step(s) catch {
++        const e = step(s) catch {
+             cpu.priv.smc = 0;
+             return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+         };
+@@ -170,7 +175,7 @@
+     cpuInit(cpu);
+ }
+ fn kw_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
+-    return run(cpu, regs);
++    return walk(cpu, regs, true);
+ }
+ fn kw_set_pgd(cpu: *Cpu, pgd: u64) callconv(.c) void {
+     kwemu.setPgd(cpu, pgd);

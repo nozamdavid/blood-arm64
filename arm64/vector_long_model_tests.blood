@@ -1,0 +1,102 @@
+namespace arm64.tests
+
+// A two-instruction path through production step. V0 aliases the source for
+// both instructions. The upper halves use complemented input bytes so
+// selecting the wrong source or preserving the wrong half is observable.
+@derive(Copy, Eq, Hash)
+priv struct LongCase {
+    priv byte: u64,
+    priv amount: u32,
+    priv mode: u32,
+}
+
+@derive(Eq, Hash)
+priv struct LongState {
+    priv input: Option<LongCase> = .None,
+    priv cpu: arm64.Cpu = arm64.Cpu {},
+    priv narrowed: bool = false,
+}
+
+priv fn long_input(c: LongCase) -> arm64.Cpu {
+    let cpu = arm64.Cpu { pc: 0x2000, nzcv: 0xf0000000, fpsr: 17 }
+    cpu.v[0] = c.byte * 0x0101010101010101
+    cpu.v[1] = std.u64.MAX - cpu.v[0]
+    cpu
+}
+
+@derive(Copy)
+priv struct WidenRestore {}
+
+impl verify.Named<LongCase> for WidenRestore {
+    fn action_name(_m: Self, c: LongCase) -> str { "byte ${c.byte} amount ${c.amount} mode ${c.mode}" }
+}
+
+impl verify.Model<LongState, LongCase> for WidenRestore {
+    fn init(_m: Self, mut out: Vec<LongState>) { out.push(LongState {}) }
+    fn actions(_m: Self, s: LongState, mut out: Vec<LongCase>) {
+        if s.narrowed { return }
+        if s.input is .Some(c) {
+            out.push(c)
+            return
+        }
+        for byte in 0..256 {
+            for amount in 1..8 {
+                for mode in 0..4 {
+                    out.push(LongCase { byte, amount: amount.to_u32(), mode: mode.to_u32() })
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, s: LongState, c: LongCase) -> Option<LongState> {
+        let narrowed = s.input.is_some()
+        let cpu = if narrowed { s.cpu.clone() } else { long_input(c) }
+        let word = if narrowed {
+            0x0f009400 | ((16 - c.amount) << 16) // SQSHRN or UQSHRN
+        } else {
+            0x0f00a400 | ((8 + c.amount) << 16) // SSHLL or USHLL
+        }
+        if arm64.step(mut cpu, word | (c.mode << 29)) != .Advanced { return .None }
+        .Some(LongState { input: .Some(c), cpu: move cpu, narrowed })
+    }
+
+    fn check(_m: Self, s: LongState, mut broken: Vec<verify.FailureId>) {
+        let .Some(c) = s.input else { return }
+        let expected = long_input(c)
+        let high = c.mode >= 2
+        let byte = if high { 255 - c.byte } else { c.byte }
+        let x = byte.to_i64()
+        if c.mode % 2 == 0 && x >= 128 { x -= 256 }
+        for _i in 0..c.amount.to_u64() { x *= 2 }
+        let half = (x.to_u64() & 65535) * 0x0001000100010001
+        expected.pc = 0x2004
+        expected.v[0] = half
+        expected.v[1] = half
+        if s.narrowed {
+            expected.pc = 0x2008
+            let restored = byte * 0x0101010101010101
+            if high {
+                expected.v[1] = restored
+            } else {
+                expected.v[0] = restored
+                expected.v[1] = 0
+            }
+        }
+        if s.cpu != expected {
+            broken.push(verify.FailureId.invariant("widen", .Custom("byte=${c.byte} amount=${c.amount} mode=${c.mode}")))
+        }
+    }
+}
+
+test "all byte values widen then narrow in place without saturation" {
+    let spec = verify.spec<WidenRestore, LongState, LongCase>(WidenRestore {})
+    let result = spec.try_explore(.{ name: "widen" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states == 14337
+        assert edges == 14336
+        assert depth == 2
+    } else {
+        assert false
+    }
+}

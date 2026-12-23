@@ -1,0 +1,143 @@
+namespace arm64
+
+priv fn crypto_words(pair: [u64; 2]) -> [u32; 4] {
+    [pair[0].to_u32(), (pair[0] >> 32).to_u32(), pair[1].to_u32(), (pair[1] >> 32).to_u32()]
+}
+
+priv fn crypto_pair(w: [u32; 4]) -> [u64; 2] {
+    [w[0].to_u64() | (w[1].to_u64() << 32), w[2].to_u64() | (w[3].to_u64() << 32)]
+}
+
+// All sums below are the fixed-width wrapping sums of FIPS 180-4.
+@overflow(wrap)
+priv fn sha1_four(op: u32, d: [u32; 4], n: [u32; 4], m: [u32; 4]) -> [u32; 4] {
+    let a = d[0]
+    let b = d[1]
+    let c = d[2]
+    let h = d[3]
+    let e = n[0]
+    for w in m {
+        let f = match op {
+            0 => h ^ (b & (c ^ h)), // choose
+            1 => b ^ c ^ h,         // parity
+            _ => (b & c) | ((b | c) & h), // majority
+        }
+        let next = a.rotate_left(5) + f + e + w
+        e = h
+        h = c
+        c = b.rotate_right(2)
+        b = a
+        a = next
+    }
+    [a, b, c, h]
+}
+
+@overflow(wrap)
+priv fn sha256_four(first: [u32; 4], second: [u32; 4], m: [u32; 4], low: bool) -> [u32; 4] {
+    let a = first[0]
+    let b = first[1]
+    let c = first[2]
+    let d = first[3]
+    let e = second[0]
+    let f = second[1]
+    let g = second[2]
+    let h = second[3]
+    for w in m {
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
+        let t1 = h + s1 + (g ^ (e & (f ^ g))) + w
+        let t2 = s0 + ((a & b) | ((a | b) & c))
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    }
+    if low { [a, b, c, d] } else { [e, f, g, h] }
+}
+
+@overflow(wrap)
+priv fn sha256_schedule(d: [u32; 4], n: [u32; 4], m: [u32; 4], second: bool) -> [u32; 4] {
+    let out: [u32; 4] = [0; 4]
+    for i in 0..4 {
+        if second {
+            let x = if i < 2 { m[i + 2] } else { out[i - 2] }
+            let y = if i < 3 { n[i + 1] } else { m[0] }
+            out[i] = d[i] + y + (x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10))
+        } else {
+            let x = if i < 3 { d[i + 1] } else { n[0] }
+            out[i] = d[i] + (x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3))
+        }
+    }
+    out
+}
+
+priv fn sha32(op: u32, vd: [u64; 2], vn: [u64; 2], vm: [u64; 2]) -> [u64; 2] {
+    let d = crypto_words(vd)
+    let n = crypto_words(vn)
+    let m = crypto_words(vm)
+    match op {
+        0x5e280800 => [n[0].rotate_right(2).to_u64(), 0], // SHA1H
+        0x5e281800 => { // SHA1SU1
+            let w = (d[0] ^ n[1]).rotate_left(1)
+            crypto_pair([w, (d[1] ^ n[2]).rotate_left(1), (d[2] ^ n[3]).rotate_left(1), (d[3] ^ w).rotate_left(1)])
+        },
+        0x5e282800 => crypto_pair(sha256_schedule(d, n, m, false)),
+        0x5e003000 => [vd[0] ^ vm[0] ^ vd[1], vd[1] ^ vm[1] ^ vn[0]], // SHA1SU0
+        0x5e004000 => crypto_pair(sha256_four(d, n, m, true)),
+        0x5e005000 => crypto_pair(sha256_four(n, d, m, false)),
+        0x5e006000 => crypto_pair(sha256_schedule(d, n, m, true)),
+        _ => crypto_pair(sha1_four((op >> 12) & 3, d, n, m)),
+    }
+}
+
+@overflow(wrap)
+priv fn sha512_t1(x: u64, y: u64, z: u64, w: u64) -> u64 {
+    let sigma = x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41)
+    w + sigma + (z ^ (x & (y ^ z)))
+}
+
+@overflow(wrap)
+priv fn sha512_t2(x: u64, y: u64, z: u64, w: u64) -> u64 {
+    let sigma = x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39)
+    w + sigma + ((x & y) | ((x | y) & z))
+}
+
+@overflow(wrap)
+priv fn sha64(op: u32, d: [u64; 2], n: [u64; 2], m: [u64; 2]) -> [u64; 2] {
+    if op == 0xce608000 { // SHA512H
+        let high = sha512_t1(m[1], n[0], n[1], d[1])
+        return [sha512_t1(high + m[0], m[1], n[0], d[0]), high]
+    }
+    if op == 0xce608400 { // SHA512H2
+        let high = sha512_t2(m[0], m[1], n[0], d[1])
+        return [sha512_t2(high, m[0], m[1], d[0]), high]
+    }
+    let out: [u64; 2] = [0; 2]
+    for i in 0..2 {
+        if op == 0xcec08000 { // SHA512SU0
+            let x = if i == 0 { d[1] } else { n[0] }
+            out[i] = d[i] + (x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7))
+        } else { // SHA512SU1
+            let x = n[i]
+            out[i] = d[i] + m[i] + (x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6))
+        }
+    }
+    out
+}
+
+priv fn sha3_lanes(op: u32, n: [u64; 2], m: [u64; 2], a: [u64; 2], rotation: u64) -> [u64; 2] {
+    let out: [u64; 2] = [0; 2]
+    for i in 0..2 {
+        out[i] = match op {
+            0xce000000 => n[i] ^ m[i] ^ a[i], // EOR3
+            0xce200000 => n[i] ^ (m[i] & (a[i] ^ std.u64.MAX)), // BCAX
+            0xce608c00 => n[i] ^ m[i].rotate_left(1), // RAX1
+            _ => (n[i] ^ m[i]).rotate_right(rotation), // XAR
+        }
+    }
+    out
+}

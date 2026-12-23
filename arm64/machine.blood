@@ -1,0 +1,62 @@
+namespace arm64
+
+/// Owned execution state. The only guest inputs are the initial registers and
+/// mapping, including any bytes and permissions supplied between run calls.
+@derive(Eq, Hash)
+pub struct Machine {
+    pub cpu: Cpu = Cpu {},
+    pub base: u64 = 0,
+    pub data: Vec<u8> = [],
+    pub perms: Vec<u8> = [],
+}
+
+pub struct Snapshot { priv image: Machine }
+
+/// Freeze registers, memory, mapping base and permissions together.
+pub fn Machine.snapshot(m: Machine) -> Snapshot {
+    Snapshot { image: m.clone() }
+}
+
+/// Every restore yields independent writable state, including code bytes.
+pub fn Snapshot.restore(s: Snapshot) -> Machine { s.image.clone() }
+
+@derive(Copy, Eq)
+pub enum Stop {
+    Budget,
+    Syscall { imm: u32 },
+    Breakpoint { imm: u32 },
+    Unsupported { word: u32 },
+    InvalidMap,
+    Faulted { fault: Fault },
+}
+
+@derive(Copy, Eq)
+pub struct Run {
+    pub retired: u64,
+    pub stop: Stop,
+}
+
+pub fn Machine.tick(mut m: Machine) -> Tick {
+    arm64.tick(mut m.cpu, mut m.data.view_of_mut(), m.perms, m.base)
+}
+
+pub fn Machine.run(mut m: Machine, budget: u64) -> Run {
+    arm64.run(mut m.cpu, mut m.data.view_of_mut(), m.perms, m.base, budget)
+}
+
+/// Run against caller-owned memory. A zero budget never fetches.
+/// A failed instruction is uncounted and is still at the current PC.
+pub fn run(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, budget: u64) -> Run {
+    let retired: u64 = 0
+    while retired < budget {
+        match tick(mut cpu, mut data, perms, base) {
+            .Advanced => retired += 1,
+            .Syscall { imm } => return Run { retired: retired + 1, stop: .Syscall { imm } },
+            .Breakpoint { imm } => return Run { retired, stop: .Breakpoint { imm } },
+            .InvalidMap => return Run { retired, stop: .InvalidMap },
+            .Unsupported { word } => return Run { retired, stop: .Unsupported { word } },
+            .Faulted { fault } => return Run { retired, stop: .Faulted { fault } },
+        }
+    }
+    Run { retired, stop: .Budget }
+}

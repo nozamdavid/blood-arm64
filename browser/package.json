@@ -1,0 +1,20 @@
+{
+  "name": "blood-arm64-browser",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node serve.mjs",
+    "test": "node test.mjs",
+    "test:guests": "node suite.mjs",
+    "test:reference": "node build.mjs --reference && node reference-test.mjs"
+  },
+  "dependencies": {
+    "@xterm/xterm": "6.0.0",
+    "@xterm/addon-fit": "0.11.0",
+    "unkernel": "0.3.0-261211-8c60aa6"
+  },
+  "devDependencies": {
+    "binaryen": "132.0.0"
+  }
+}

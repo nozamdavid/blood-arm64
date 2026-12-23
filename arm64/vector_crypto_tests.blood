@@ -1,0 +1,133 @@
+namespace arm64.crypto_tests
+
+@derive(Copy, Eq, Hash)
+priv struct Probe {
+    priv word: u32,
+    priv bits: u64,
+    priv lo: u64,
+    priv hi: u64,
+}
+
+priv fn fixture(isa: u64) -> arm64.Cpu {
+    let cpu = arm64.Cpu {
+        isa, events: true, pc: 0xfffffffffffffffc, counter: std.u64.MAX,
+        nzcv: 0xb0000000, fpcr: 0x400000, fpsr: 0x08000001,
+    }
+    cpu.v[0] = 0x0706050403020100
+    cpu.v[1] = 0x0f0e0d0c0b0a0908
+    cpu.v[2] = 0x8899aabbccddeeff
+    cpu.v[3] = 0x0011223344556677
+    cpu.v[4] = 0xfedcba9876543210
+    cpu.v[5] = 0x0123456789abcdef
+    cpu.v[6] = 0x7fffffffffffffff
+    cpu.v[7] = 0xaaaaaaaa55555555
+    cpu
+}
+
+// Fixed V0 answers from Unicorn 2.1.4, ARM64_MAX, using the fixture above.
+// V1, V2, V3 are the source registers for two-, three- and four-register forms.
+priv fn vectors() -> [Probe; 24] {
+    [
+        Probe { word: 0x4e284820, bits: 1, lo: 0x8ac0a80876cf7916, hi: 0x84dbdf75739e15d2 }, // AESE
+        Probe { word: 0x4e285820, bits: 1, lo: 0x92cb61f473844e7d, hi: 0x5f6e0625fbef1b6b }, // AESD
+        Probe { word: 0x4e286820, bits: 1, lo: 0xeebbcc99aaff88dd, hi: 0x6633441122770055 }, // AESMC
+        Probe { word: 0x4e287820, bits: 1, lo: 0x6633441122770055, hi: 0xeebbcc99aaff88dd }, // AESIMC
+        Probe { word: 0x0ee2e020, bits: 2, lo: 0x58cf75c02cff01f0, hi: 0x78ef55e00cdf21d0 }, // PMULL
+        Probe { word: 0x4ee2e020, bits: 2, lo: 0x20203311286c3b5d, hi: 0x00001331084c1b7d }, // PMULL2
+        Probe { word: 0x5e020020, bits: 4, lo: 0x65f9cc73a4bae7d5, hi: 0xeb9f1285799f04e8 }, // SHA1C
+        Probe { word: 0x5e021020, bits: 4, lo: 0x03bd764189f490ea, hi: 0xe99d1083798f24b8 }, // SHA1P
+        Probe { word: 0x5e022020, bits: 4, lo: 0xb447da84ecc09740, hi: 0xeca01386983da306 }, // SHA1M
+        Probe { word: 0x5e023020, bits: 4, lo: 0xf6d4b2907e5c3a18, hi: 0x86b4e2d04e7c2a18 }, // SHA1SU0
+        Probe { word: 0x5e024020, bits: 8, lo: 0x87a36add14011032, hi: 0x51032c3a7da5d55f }, // SHA256H
+        Probe { word: 0x5e025020, bits: 8, lo: 0x17a0cab34f06f44d, hi: 0x318a529c3bab852f }, // SHA256H2
+        Probe { word: 0x5e026020, bits: 8, lo: 0x157a93df2b040ace, hi: 0xa0f375d28f4f3d1b }, // SHA256SU1
+        Probe { word: 0x5e280820, bits: 4, lo: 0x00000000f3377bbf, hi: 0x0000000000000000 }, // SHA1H
+        Probe { word: 0x5e281820, bits: 4, lo: 0x86a6c6e617375777, hi: 0x3072b4f616365676 }, // SHA1SU1
+        Probe { word: 0x5e282820, bits: 8, lo: 0x9a3b5cf58cb1ce6b, hi: 0xaccc0241a5c6e780 }, // SHA256SU0
+        Probe { word: 0xce628020, bits: 72, lo: 0x6f0eb8e3baf467ff, hi: 0x862240630b2f4d6e }, // SHA512H
+        Probe { word: 0xce628420, bits: 72, lo: 0x12c83d038ccfc7c5, hi: 0xdfe23db7cb69365b }, // SHA512H2
+        Probe { word: 0xce628820, bits: 72, lo: 0x0113820435e1acec, hi: 0xbc79078460b1e5a2 }, // SHA512SU1
+        Probe { word: 0xcec08020, bits: 72, lo: 0x169c1995149a1b9f, hi: 0x49e38cae35459a54 }, // SHA512SU0
+        Probe { word: 0xce628c20, bits: 128, lo: 0x7520df8b20758ade, hi: 0x0257a8fc5702fda9 }, // RAX1
+        Probe { word: 0xce020c20, bits: 128, lo: 0x09baefdc45762310, hi: 0xab98cdfe98abfecd }, // EOR3
+        Probe { word: 0xce220c20, bits: 128, lo: 0x0899aabbccddeeff, hi: 0x01106776ccffeedd }, // BCAX
+        Probe { word: 0xce82e420, bits: 128, lo: 0x228811dd44ee77bb, hi: 0x9933aa66ff55cc00 }, // XAR
+    ]
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Action { priv probe: Probe, priv isa: u64 }
+
+@derive(Eq, Hash)
+priv struct State {
+    priv input: Option<Action> = .None,
+    priv cpu: arm64.Cpu,
+    priv outcome: arm64.Outcome = .Unsupported,
+}
+
+@derive(Copy)
+priv struct Features {}
+
+impl verify.Named<Action> for Features {
+    fn action_name(_m: Self, a: Action) -> str { "word=${a.probe.word}, isa=${a.isa}" }
+}
+
+impl verify.Model<State, Action> for Features {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State { cpu: fixture(0) }) }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Action>) {
+        if s.input is .Some(_) { return }
+        let cases = vectors()
+        for probe in cases {
+            for isa in 0..256 { out.push(Action { probe, isa }) }
+        }
+    }
+
+    fn step(_m: Self, s: State, a: Action) -> Option<State> {
+        let cpu = s.cpu.clone()
+        cpu.isa = a.isa
+        let outcome = arm64.step(mut cpu, a.probe.word)
+        .Some(State { input: .Some(a), cpu: move cpu, outcome })
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let .Some(a) = s.input else { return }
+        let expected = fixture(a.isa)
+        let enabled = (a.isa & a.probe.bits) == a.probe.bits
+        if enabled {
+            expected.v[0] = a.probe.lo
+            expected.v[1] = a.probe.hi
+            expected.pc = 0
+            expected.counter = 0
+        }
+        let outcome: arm64.Outcome = if enabled { .Advanced } else { .Unsupported }
+        if s.cpu != expected || s.outcome != outcome {
+            broken.push(verify.FailureId.invariant("feature", .Custom("word=${a.probe.word}, isa=${a.isa}")))
+        }
+    }
+}
+
+test "all EL0 feature masks select the expected crypto instruction result or atomic rejection" {
+    let result = verify.spec<Features, State, Action>(Features {}).try_explore(.{ name: "crypto" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert edges == 6144
+        assert states == 6145
+        assert depth == 1
+    } else {
+        assert false
+    }
+}
+
+test "reserved AES and SHA encodings and unsupported SM3 and SM4 leave all state untouched" {
+    let before = fixture(255)
+    let cpu = before.clone()
+    let words: [u32; 10] = [
+        0x4e684820, 0x4e288820, 0x5e420020, 0x5e027020, 0x5e283820,
+        0x5e680820, 0xce420c20, 0xce62c020, 0xcec08420, 0xcec08820,
+    ]
+    for word in words {
+        assert arm64.step(mut cpu, word) == .Unsupported
+        assert cpu == before
+    }
+}

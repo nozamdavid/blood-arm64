@@ -1,0 +1,96 @@
+namespace arm64
+
+test "double multiply saturates before adding and QC stays set" {
+    let cpu = Cpu { fpsr: 17 }
+    cpu.v[0] = std.u64.MAX
+    cpu.v[1] = 77
+    cpu.v[2] = 0x80000000
+    cpu.v[4] = 0x80000000
+    assert step(mut cpu, 0x5ea29020) == .Advanced // sqdmlal d0, s1, s2
+    assert cpu.v[0] == 0x7ffffffffffffffe
+    assert cpu.v[1] == 0
+    assert cpu.fpsr == 0x08000011
+    cpu.v[0] = 0
+    cpu.v[2] = 2
+    cpu.v[4] = 3
+    assert step(mut cpu, 0x5ea2b020) == .Advanced // sqdmlsl d0, s1, s2
+    assert cpu.v[0] == 0xfffffffffffffff4
+    assert cpu.fpsr == 0x08000011
+    cpu.fpsr = 0
+    cpu.v[0] = 0x8000000000000000
+    assert step(mut cpu, 0x5ea2b020) == .Advanced
+    assert cpu.v[0] == 0x8000000000000000
+    assert cpu.fpsr == 0x08000000
+}
+
+test "round before narrowing, saturate both ends of a signed input" {
+    let cpu = Cpu {}
+    cpu.v[2] = 0x01ff01fe0001fffe
+    cpu.v[3] = 0x7fff8000ffff0005
+    assert step(mut cpu, 0x2f0f8c20) == .Advanced // sqrshrun v0.8b, v1.8h, #1
+    assert cpu.v[0] == 0xff000003ffff0100
+    assert cpu.v[1] == 0
+    assert cpu.fpsr == 0x08000000
+}
+
+test "full-width right shifts, insert and signed to unsigned zero shift" {
+    let cpu = Cpu {}
+    cpu.v[0] = std.u64.MAX
+    cpu.v[1] = 9
+    cpu.v[2] = 0x8000000000000000
+    cpu.v[3] = 0x7fffffffffffffff
+    assert step(mut cpu, 0x6f404420) == .Advanced // sri v0.2d, v1.2d, #64
+    assert cpu.v[0] == std.u64.MAX
+    assert cpu.v[1] == 9
+    assert step(mut cpu, 0x6f403420) == .Advanced // ursra v0.2d, v1.2d, #64
+    assert cpu.v[0] == 0
+    assert cpu.v[1] == 9
+    assert cpu.fpsr == 0
+    assert step(mut cpu, 0x7f406420) == .Advanced // sqshlu d0, d1, #0
+    assert cpu.v[0] == 0
+    assert cpu.v[1] == 0
+    assert cpu.fpsr == 0x08000000
+}
+
+test "indexed dot products require the extension and honor signedness" {
+    let cpu = Cpu { isa: 0 }
+    for i in 2..4 { cpu.v[i] = 0x0101010101010101 }
+    cpu.v[5] = 0xff02030400000000
+    let before = cpu.clone()
+    assert step(mut cpu, 0x4fa2e820) == .Unsupported
+    assert cpu == before
+    cpu.isa = 0x200
+    assert step(mut cpu, 0x4fa2e820) == .Advanced // sdot v0.4s, v1.16b, v2.4b[3]
+    assert cpu.v[0] == 0x0000000800000008
+    assert cpu.v[1] == 0x0000000800000008
+    assert step(mut cpu, 0x2fa2e820) == .Advanced // udot v0.2s, v1.8b, v2.4b[3]
+    assert cpu.v[0] == 0x0000011000000110
+    assert cpu.v[1] == 0
+}
+
+test "byte polynomial multiply returns all sixteen bits without PMULL extension" {
+    let cpu = Cpu { isa: 0 }
+    cpu.v[2] = 0xff
+    cpu.v[4] = 0xff
+    assert step(mut cpu, 0x0e22e020) == .Advanced
+    assert cpu.v[0] == 0x5555
+    assert cpu.v[1] == 0
+}
+
+test "reserved SIMD long and shift encodings reject atomically" {
+    let cpu = Cpu { fpsr: 0x08000000, pc: 12, isa: 1023 }
+    cpu.v[0] = std.u64.MAX
+    let before = cpu.clone()
+    let words: [u32; 6] = [
+        0x0e229020, // SQDMLAL with byte sources
+        0x0e62e020, // 16-bit polynomial source
+        0x0f404420, // signed SRI encoding
+        0x5f088420, // scalar SHRN
+        0x6f82d020, // indexed SQRDMLAH
+        0x5fa2e820, // scalar dot product
+    ]
+    for word in words {
+        assert step(mut cpu, word) == .Unsupported
+        assert cpu == before
+    }
+}

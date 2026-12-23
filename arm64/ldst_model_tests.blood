@@ -1,0 +1,93 @@
+namespace arm64.tests
+
+// Vary one denied byte across a pair of Q registers. Index 32 grants all bytes.
+@derive(Copy, Eq, Hash)
+priv struct PairCase {
+    priv load: bool,
+    priv post: bool,
+    priv denied: u64,
+}
+
+@derive(Eq, Hash)
+priv struct PairState {
+    priv input: Option<PairCase> = .None,
+    priv status: arm64.Tick = .InvalidMap,
+    priv cpu: arm64.Cpu = arm64.Cpu {},
+    priv bytes: [u8; 48] = [0xaa; 48],
+}
+
+priv fn pair_initial(c: PairCase) -> PairState {
+    let s = PairState { input: .Some(c) }
+    // stp/ldp q0, q1, [x2, #16]! or [x2], #16
+    s.bytes[0] = 0x40
+    s.bytes[1] = 0x84
+    s.bytes[2] = if c.load { 0xc0 } else { 0x80 }
+    s.bytes[3] = if c.post { 0xac } else { 0xad }
+    s.cpu.x[2] = if c.post { 16 } else { 0 }
+    s.cpu.v[0] = 0x0807060504030201
+    s.cpu.v[1] = 0x100f0e0d0c0b0a09
+    s.cpu.v[2] = 0x1817161514131211
+    s.cpu.v[3] = 0x201f1e1d1c1b1a19
+    s
+}
+
+@derive(Copy)
+priv struct PairModel {}
+
+impl verify.Named<PairCase> for PairModel {
+    fn action_name(_m: Self, c: PairCase) -> str { "deny byte ${c.denied}" }
+}
+
+impl verify.Model<PairState, PairCase> for PairModel {
+    fn init(_m: Self, mut out: Vec<PairState>) { out.push(PairState {}) }
+    fn actions(_m: Self, state: PairState, mut out: Vec<PairCase>) {
+        if state.input is .Some(_) { return }
+        for denied in 0..=32 {
+            for mode in 0..4 {
+                out.push(PairCase { load: mode >= 2, post: mode % 2 == 1, denied })
+            }
+        }
+    }
+    fn step(_m: Self, _s: PairState, c: PairCase) -> Option<PairState> {
+        let s = pair_initial(c)
+        let perms: [u8; 48] = [7; 48]
+        if c.denied < 32 { perms[16 + c.denied] = if c.load { 6 } else { 5 } }
+        s.status = arm64.tick(mut s.cpu, mut s.bytes, perms, 0)
+        .Some(move s)
+    }
+    fn check(_m: Self, s: PairState, mut broken: Vec<verify.FailureId>) {
+        let .Some(c) = s.input else { return }
+        let expected = pair_initial(c)
+        if c.denied < 32 {
+            expected.status = .Faulted { fault: arm64.Fault {
+                kind: .Permission, access: if c.load { .Load } else { .Store },
+                address: if c.denied < 16 { 16 } else { 32 }, width: 16,
+            } }
+        } else {
+            expected.status = .Advanced
+            expected.cpu.pc = 4
+            expected.cpu.x[2] = if c.post { 32 } else { 16 }
+            if c.load {
+                for i in 0..4 { expected.cpu.v[i] = 0xaaaaaaaaaaaaaaaa }
+            } else {
+                for i in 0..32 { expected.bytes[16 + i] = (i + 1).to_u8() }
+            }
+        }
+        if s != expected {
+            broken.push(verify.FailureId.invariant("pair", .Custom(
+                "load=${c.load} post=${c.post} denied=${c.denied}")))
+        }
+    }
+}
+
+test "Q pair transfer and writeback are atomic for every single denied byte" {
+    let result = verify.spec<PairModel, PairState, PairCase>(PairModel {}).try_explore(.{ name: "pair" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert edges == 132
+        assert states == 133
+        assert depth == 1
+    } else {
+        assert false
+    }
+}

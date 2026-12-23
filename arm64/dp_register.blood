@@ -1,0 +1,161 @@
+namespace arm64
+
+priv fn extend_operand(value: u64, option: u32) -> u64 {
+    match option {
+        0 => value & 0xff,
+        1 => value & 0xffff,
+        2 => value & 0xffffffff,
+        4 => value.to_i8().to_u64(),
+        5 => value.to_i16().to_u64(),
+        6 => value.to_i32().to_u64(),
+        _ => value,
+    }
+}
+
+priv fn dp_shift_extend(mut cpu: Cpu, word: u32, rn: u64, rd: u64, mask: u64) -> Outcome {
+    let wide = (word >> 31) != 0
+    let arithmetic = (word & 0x01000000) != 0
+    let kind = (word >> 22) & 3
+    let amount = (word >> 10) & 63
+    let rm = ((word >> 16) & 31).to_u64()
+    let source = read_zr(cpu, rm)
+    if arithmetic && (word & 0x00200000) != 0 {
+        let shift = amount & 7
+        if kind != 0 || shift > 4 { return .Unsupported }
+        let a = if rn == 31 { cpu.sp } else { cpu.x[rn] }
+        let b = extend_operand(source, amount >> 3) << shift
+        let result = add_sub(mut cpu, word, a & mask, b & mask, mask)
+        return finish_integer(mut cpu, rd, result, (word & 0x20000000) == 0)
+    }
+    if (!wide && amount >= 32) || (arithmetic && kind == 3) { return .Unsupported }
+    let a = read_zr(cpu, rn) & mask
+    let b = shift_operand(source & mask, wide, kind, amount) & mask
+    if (word & 0x00200000) != 0 { b ^= mask }
+    let result = if arithmetic {
+        add_sub(mut cpu, word, a, b, mask)
+    } else {
+        logical(mut cpu, word, a, b, mask)
+    }
+    finish_integer(mut cpu, rd, result, false)
+}
+
+priv fn dp_register(mut cpu: Cpu, word: u32, rn: u64, rd: u64, mask: u64) -> Outcome {
+    let rm = ((word >> 16) & 31).to_u64()
+    let a = read_zr(cpu, rn) & mask
+    let b = read_zr(cpu, rm) & mask
+    let op = (word >> 10) & 63
+    let result: u64 = 0
+    if (word & 0x01000000) != 0 {
+        let acc = read_zr(cpu, (op & 31).to_u64())
+        let .Some(value) = multiply(word, a, b, acc) else { return .Unsupported }
+        result = value
+    } else {
+        match (word >> 21) & 7 {
+            0 => {
+                if op != 0 { return .Unsupported }
+                let carry = ((cpu.nzcv >> 29) & 1).to_u64()
+                result = add_with_carry(mut cpu, word, a, b, mask, carry)
+            },
+            2 => {
+                if (word & 0x20000410) != 0x20000000 { return .Unsupported }
+                if condition(cpu.nzcv, op >> 2) {
+                    let operand = if (op & 2) != 0 { rm } else { b }
+                    let _ = add_sub(mut cpu, word, a, operand, mask)
+                } else {
+                    cpu.nzcv = (word & 15) << 28
+                }
+                cpu.pc = cpu.pc.wrapping_add(4)
+                return .Advanced
+            },
+            4 => {
+                if (word & 0x20000800) != 0 { return .Unsupported }
+                result = a
+                if !condition(cpu.nzcv, op >> 2) {
+                    result = if (word & 0x40000000) != 0 { ~b } else { b }
+                    if (op & 1) != 0 { result = result.wrapping_add(1) }
+                }
+            },
+            6 => {
+                if (word & 0x20000000) != 0 { return .Unsupported }
+                if (word & 0x40000000) != 0 {
+                    if rm != 0 { return .Unsupported }
+                    let .Some(value) = unary_integer(op, a, mask) else { return .Unsupported }
+                    result = value
+                } else {
+                    let .Some(value) = binary_integer(op, a, b, mask, cpu.isa) else { return .Unsupported }
+                    result = value
+                }
+            },
+            _ => return .Unsupported,
+        }
+    }
+    finish_integer(mut cpu, rd, result & mask, false)
+}
+
+priv fn unary_integer(op: u32, a: u64, mask: u64) -> Option<u64> {
+    let wide = mask == std.u64.MAX
+    match op {
+        0 => .Some(if wide { a.reverse_bits() } else { a.to_u32().reverse_bits().to_u64() }),
+        1 => .Some(((a >> 8) & 0x00ff00ff00ff00ff) | ((a & 0x00ff00ff00ff00ff) << 8)),
+        2 => .Some(a.swap_bytes().rotate_right(32)),
+        3 => if wide { .Some(a.swap_bytes()) } else { .None },
+        4 => .Some(a.leading_zeros() - mask.leading_zeros()),
+        5 => {
+            let sign = mask ^ (mask >> 1)
+            let normalized = if (a & sign) == 0 { a } else { a ^ mask }
+            .Some(normalized.leading_zeros() - mask.leading_zeros() - 1)
+        },
+        _ => .None,
+    }
+}
+
+priv fn binary_integer(op: u32, a: u64, b: u64, mask: u64, isa: u64) -> Option<u64> {
+    let wide = mask == std.u64.MAX
+    if op == 2 || op == 3 {
+        if b == 0 { return .Some(0) }
+        if op == 2 { return .Some(a / b) }
+        // MIN / -1 wraps to MIN on A64.
+        if b == mask { return .Some((~a).wrapping_add(1)) }
+        if wide { return .Some((a.to_i64() / b.to_i64()).to_u64()) }
+        return .Some((a.to_i32() / b.to_i32()).to_u64())
+    }
+    if op >= 8 && op <= 11 {
+        let count = b.to_u32() & (if wide { 63 } else { 31 })
+        return .Some(shift_operand(a, wide, op & 3, count))
+    }
+    if op >= 16 && op <= 23 && (isa & 16) != 0 && wide == ((op & 3) == 3) {
+        let poly: u32 = if (op & 4) == 0 { 0xedb88320 } else { 0x82f63b78 }
+        let count: u64 = 8 << (op & 3).to_u64()
+        let crc = a.to_u32()
+        for bit in 0..count {
+            let feedback = (crc ^ (b >> bit).to_u32()) & 1
+            crc >>= 1
+            if feedback != 0 { crc ^= poly }
+        }
+        return .Some(crc.to_u64())
+    }
+    .None
+}
+
+priv fn multiply(word: u32, a: u64, b: u64, acc: u64) -> Option<u64> {
+    let kind = (word >> 21) & 7
+    let subtract = (word & 0x8000) != 0
+    if (word & 0x60000000) != 0 || ((word >> 31) == 0 && kind != 0) { return .None }
+    let product: u64 = 0
+    match kind {
+        0 => product = a.wrapping_mul(b),
+        1 => product = a.to_i32().to_u64().wrapping_mul(b.to_i32().to_u64()),
+        5 => product = (a & 0xffffffff) * (b & 0xffffffff),
+        2 | 6 => {
+            if subtract { return .None }
+            let high = a.mul_hi(b)
+            if kind == 2 {
+                if (a >> 63) != 0 { high = high.wrapping_sub(b) }
+                if (b >> 63) != 0 { high = high.wrapping_sub(a) }
+            }
+            return .Some(high)
+        },
+        _ => return .None,
+    }
+    .Some(if subtract { acc.wrapping_sub(product) } else { acc.wrapping_add(product) })
+}

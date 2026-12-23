@@ -1,0 +1,23 @@
+namespace arm64
+
+// A64 lane numbers run from the low bit of each vector. Supported widths
+// divide 64, so an element always falls entirely within one of the halves.
+priv fn lane_mask(bits: u64) -> u64 { std.u64.MAX >> (64 - bits) }
+
+priv fn lane(cpu: Cpu, reg: u64, bits: u64, index: u64) -> u64 {
+    let pos = index * bits
+    (cpu.v[reg * 2 + pos / 64] >> (pos % 64)) & lane_mask(bits)
+}
+
+priv fn signed_lane(value: u64, bits: u64) -> i64 {
+    let shift = 64 - bits
+    (value << shift).to_i64() >> shift.to_i64()
+}
+
+priv fn set_lane(mut cpu: Cpu, reg: u64, bits: u64, index: u64, value: u64) {
+    let pos = index * bits
+    let at = reg * 2 + pos / 64
+    let shift = pos % 64
+    let mask = lane_mask(bits) << shift
+    cpu.v[at] = (cpu.v[at] & (std.u64.MAX ^ mask)) | ((value << shift) & mask)
+}

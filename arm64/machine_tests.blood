@@ -1,0 +1,122 @@
+namespace arm64.tests
+
+// ldrb w1, [x0]; add w1, w1, #1; strb w1, [x0]; b #-12
+priv fn counter() -> arm64.Machine {
+    let m = arm64.Machine {
+        base: 0x1000,
+        cpu: arm64.Cpu { pc: 0x1000, sp: 77, nzcv: 0xa0000000 },
+        data: [1, 0, 0x40, 0x39, 0x21, 4, 0, 0x11, 1, 0, 0, 0x39, 0xfd, 0xff, 0xff, 0x17, 254],
+        perms: [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3],
+    }
+    m.cpu.x[0] = 0x1010
+    m
+}
+
+test "all splits of a bounded counter run agree, including byte wrap" {
+    let whole = counter()
+    assert whole.run(41) == arm64.Run { retired: 41, stop: .Budget }
+    assert whole.data[16] == 8
+    assert whole.cpu.x[1] == 8
+    assert whole.cpu.pc == 0x1004
+    for split in 0..=41 {
+        let first = counter()
+        assert first.run(split).retired == split
+        let image = first.snapshot()
+        let replay = image.restore()
+        let outcome = first.run(41 - split)
+        assert replay.run(41 - split) == outcome
+        assert first == replay
+        assert replay == whole
+    }
+}
+
+test "forked input, code, permissions and registers do not leak through a snapshot" {
+    let live = counter()
+    let image = live.snapshot()
+    let fork = image.restore()
+    live.data[16] = 10
+    live.cpu.sp = 111
+    live.perms[16] = arm64.READ
+    let trapped = live.run(20)
+    assert trapped.retired == 2
+    assert trapped.stop == arm64.Stop.Faulted { fault: arm64.Fault {
+        kind: .Permission, access: .Store, address: 0x1010, width: 1,
+    } }
+    let paused = live.snapshot()
+    live.perms[16] = arm64.WRITE
+    assert live.run(1).retired == 1
+    assert live.data[16] == 11
+    let retry = paused.restore()
+    assert retry.run(3) == arm64.Run { retired: 0, stop: trapped.stop }
+    assert retry == paused.restore()
+    fork.data[0] = 0
+    fork.data[2] = 0
+    fork.data[3] = 0
+    assert fork.run(1) == arm64.Run { retired: 0, stop: .Unsupported { word: 0 } }
+    fork.base = 0
+    let clean = image.restore()
+    assert clean == counter()
+    assert clean.run(3).retired == 3
+    assert clean.data[16] == 255
+    assert image.restore() == counter()
+}
+
+test "zero budget does not inspect even an invalid mapping" {
+    let m = counter()
+    m.perms.clear()
+    let before = m.snapshot()
+    assert m.run(0) == arm64.Run { retired: 0, stop: .Budget }
+    assert m.run(std.u64.MAX) == arm64.Run { retired: 0, stop: .InvalidMap }
+    assert m == before.restore()
+}
+
+// A cyclic model. One edge is a real tick. The invariant checks four more
+// retirements from each reachable state with and without a mid-run restore.
+@derive(Copy)
+priv struct Replay {}
+
+impl verify.Named<u64> for Replay {
+    fn action_name(_m: Self, _a: u64) -> str { "tick" }
+}
+
+impl verify.Model<arm64.Machine, u64> for Replay {
+    fn init(_m: Self, mut out: Vec<arm64.Machine>) { out.push(counter()) }
+    fn actions(_m: Self, _s: arm64.Machine, mut out: Vec<u64>) { out.push(1) }
+
+    fn step(_m: Self, s: arm64.Machine, _a: u64) -> Option<arm64.Machine> {
+        let next = s.clone()
+        if next.tick() != .Advanced { return .None }
+        .Some(move next)
+    }
+
+    fn check(_m: Self, s: arm64.Machine, mut broken: Vec<verify.FailureId>) {
+        let direct = s.clone()
+        let split = s.clone()
+        if (direct.run(4) != arm64.Run { retired: 4, stop: .Budget }) || split.run(2).retired != 2 {
+            broken.push(verify.FailureId.invariant("replay", .Custom("unexpected stop")))
+            return
+        }
+        let image = split.snapshot()
+        let fork = image.restore()
+        fork.perms[16] = 0
+        fork.data[16] ^= 255
+        fork.cpu.x[1] = std.u64.MAX
+        let replay = image.restore()
+        if replay != split || replay.run(2).retired != 2 || replay != direct || image.restore() != split {
+            broken.push(verify.FailureId.invariant("replay", .Custom("divergent restart or shared state")))
+        }
+    }
+}
+
+test "counter replay and fork isolation hold over the complete reachable cycle" {
+    let result = verify.spec<Replay, arm64.Machine, u64>(Replay {}).try_explore(.{
+        name: "replay", max_states: .Some(1100),
+    })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == 1025
+        assert edges == 1025
+    } else {
+        assert false
+    }
+}

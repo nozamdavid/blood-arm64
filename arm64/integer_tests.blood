@@ -1,0 +1,84 @@
+namespace arm64
+
+test "signed arithmetic handles negative shifted operands and old destination values" {
+    let cpu = Cpu { nzcv: 0xf0000000 }
+    cpu.x[0] = 0x8000000000000000
+    cpu.x[1] = 0x8000000080000000
+    assert step(mut cpu, 0xab81fc00) == .Advanced // adds x0, x0, x1, asr #63
+    assert cpu.x[0] == 0x7fffffffffffffff
+    assert cpu.nzcv == 0x30000000 // C V
+    cpu.x[0] = 0x7fffffff
+    assert step(mut cpu, 0x6b817c00) == .Advanced // subs w0, w0, w1, asr #31
+    assert cpu.x[0] == 0x80000000
+    assert cpu.nzcv == 0x90000000 // N V
+    assert step(mut cpu, 0x2b817c00) == .Advanced // adds w0, w0, w1, asr #31
+    assert cpu.x[0] == 0x7fffffff
+    assert cpu.nzcv == 0x30000000
+    cpu.x[1] = 1
+    assert step(mut cpu, 0x8b01fc01) == .Advanced // add x1, x0, x1, lsl #63
+    assert cpu.x[1] == 0x800000007fffffff
+    assert cpu.nzcv == 0x30000000
+}
+
+test "shifted register 31 reads zero and never writes SP" {
+    let cpu = Cpu { sp: 77, nzcv: 0x50000000 }
+    cpu.x[0] = 1
+    assert step(mut cpu, 0x4b0003e1) == .Advanced // neg w1, w0
+    assert cpu.x[1] == 0xffffffff
+    assert step(mut cpu, 0x4b41043f) == .Advanced // sub wzr, w1, w1, lsr #1
+    assert cpu.sp == 77
+    assert cpu.nzcv == 0x50000000
+    assert step(mut cpu, 0xeb1f003f) == .Advanced // cmp x1, xzr
+    assert cpu.nzcv == 0x20000000
+    assert cpu.sp == 77
+    assert cpu.x[1] == 0xffffffff
+}
+
+test "logical shifts rotate within W or X and flag writers clear C and V" {
+    let cpu = Cpu { sp: 9, nzcv: 0x30000000 }
+    cpu.x[1] = 0x80000000ffffffff
+    assert step(mut cpu, 0xaa0103e2) == .Advanced // mov x2, x1
+    assert cpu.x[2] == cpu.x[1]
+    cpu.x[2] = 1
+    assert step(mut cpu, 0xcae2fc22) == .Advanced // eon x2, x1, x2, ror #63
+    assert cpu.x[2] == 0x7fffffff00000002
+    assert cpu.nzcv == 0x30000000
+    cpu.x[2] = 0x80000001
+    cpu.x[1] = 0x1234567800000008
+    assert step(mut cpu, 0x6ac11043) == .Advanced // ands w3, w2, w1, ror #4
+    assert cpu.x[3] == 0x80000000
+    assert cpu.nzcv == 0x80000000
+    assert step(mut cpu, 0xea20001f) == .Advanced // bics xzr, x0, x0
+    assert cpu.nzcv == 0x40000000
+    assert cpu.sp == 9
+}
+
+test "wide moves replace the requested lane and truncate W writes" {
+    let cpu = Cpu { nzcv: 0xb0000000 }
+    cpu.x[0] = 0x0123456789abcdef
+    assert step(mut cpu, 0xf2f55540) == .Advanced // movk x0, #0xaaaa, lsl #48
+    assert cpu.x[0] == 0xaaaa456789abcdef
+    assert step(mut cpu, 0x72a24680) == .Advanced // movk w0, #0x1234, lsl #16
+    assert cpu.x[0] == 0x1234cdef
+    assert step(mut cpu, 0x12b579a1) == .Advanced // movn w1, #0xabcd, lsl #16
+    assert cpu.x[1] == 0x5432ffff
+    assert step(mut cpu, 0xd2dbd5a1) == .Advanced // movz x1, #0xdead, lsl #32
+    assert cpu.x[1] == 0xdead00000000
+    assert cpu.nzcv == 0xb0000000
+}
+
+test "invalid shifts and unsupported adjacent classes reject before mutation" {
+    let original = Cpu { pc: 0x1234, sp: 0xabcd, nzcv: 0x50000000 }
+    original.x[0] = 0x123456789abcdef0
+    let cpu = original.clone()
+    let words: [u32; 10] = [
+        0x2b008000, 0xebc10000, 0x6a008000, // W shift >=32, arithmetic ROR, W logical shift >=32
+        0x8b211400, 0x9a010400, // extended ADD shift 5, reserved ADC field
+        0x12c00000, 0x52e00000, 0x72c00000, 0xb2800000, // high W lanes, reserved MOV opcode
+        0xb240fc00, // ORR immediate with reserved all-ones element
+    ]
+    for word in words {
+        assert step(mut cpu, word) == .Unsupported
+        assert cpu == original
+    }
+}

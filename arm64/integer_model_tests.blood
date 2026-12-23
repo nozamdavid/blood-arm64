@@ -1,0 +1,197 @@
+namespace arm64.integer_tests
+
+// The model reads X1 with only bits 63, 32, 31 and 0 set. Both 32- and
+// 64-bit interpretations are negative and rotations cross the sign bit.
+priv const INPUT: u64 = 0x8000000180000001
+priv const LEFT: u64 = 0x5555555555555555
+priv const OLD: u64 = 0x0123456789abcdef
+priv const FLAGS: u32 = 0x30000000
+
+@derive(Copy, Eq, Hash)
+priv struct Case {
+    priv word: u32,
+    priv before: u32 = FLAGS,
+    priv after: u32 = FLAGS,
+    priv x2: u64 = OLD,
+    priv pc: u64 = 0x1004,
+    priv link: u64 = 0x2000,
+    priv rejected: bool = false,
+}
+
+priv fn fixture(flags: u32) -> arm64.Cpu {
+    let cpu = arm64.Cpu { pc: 0x1000, sp: 77, nzcv: flags }
+    cpu.x[0] = LEFT
+    cpu.x[1] = INPUT
+    cpu.x[2] = OLD
+    cpu.x[30] = 0x2000
+    cpu
+}
+
+priv fn expected_nz(value: u64, sign: u64) -> u32 {
+    if value >= sign { return 0x80000000 }
+    if value == 0 { 0x40000000 } else { 0 }
+}
+
+// Use repeated one-bit arithmetic instead of the implementation's variable
+// shifts and rotations. All arithmetic cases have Rn=ZR, so no addition
+// carries and subtraction borrows exactly when its source is nonzero.
+priv fn shifts(mut out: Vec<Case>, sf: u32, kind: u32) {
+    let mask: u64 = if sf == 1 { std.u64.MAX } else { 0xffffffff }
+    let sign = mask / 2 + 1
+    let b = INPUT & mask
+    for amount in 0..64 {
+        let common = (sf << 31) | (kind << 22) | (1 << 16) | (amount.to_u32() << 10) | 2
+        let reserved = sf == 0 && amount >= 32
+        for op in 0..4 {
+            let code = common | (op.to_u32() << 29)
+            let word = code | 0x0b0003e0
+            let sub = op >= 2
+            let value = if sub && b != 0 { mask - b + 1 } else { b }
+            let flags = expected_nz(value, sign)
+            if sub && b == 0 { flags |= 0x20000000 }
+            if sub && b == sign { flags |= 0x10000000 }
+            out.push(Case {
+                word, x2: value, after: if op % 2 == 1 { flags } else { FLAGS },
+                rejected: reserved || kind == 3,
+            })
+            for invert in 0..2 {
+                let rhs = if invert == 1 { mask - b } else { b }
+                let lhs = LEFT & mask
+                let result = match op {
+                    1 => lhs | rhs,
+                    2 => lhs ^ rhs,
+                    _ => lhs & rhs,
+                }
+                out.push(Case {
+                    word: code | 0x0a000000 | (invert.to_u32() << 21),
+                    x2: result, after: if op == 3 { expected_nz(result, sign) } else { FLAGS },
+                    rejected: reserved,
+                })
+            }
+        }
+        b = match kind {
+            0 => (b % sign) * 2,
+            1 => b / 2,
+            2 => b / 2 + sign,
+            _ => b / 2 + (b % 2) * sign,
+        }
+    }
+}
+
+priv fn moves(mut out: Vec<Case>, sf: u32) {
+    for lane in 0..4 {
+        for op in 0..4 {
+            let word = 0x12800002 | (sf << 31) | (op.to_u32() << 29) | (lane.to_u32() << 21) | (0xabcd << 5)
+            let value: u64 = 0
+            let count: u64 = if sf == 1 { 4 } else { 2 }
+            for index in 0..count {
+                let pos = index * 16
+                let field: u64 = if lane == index { 0xabcd } else { 0 }
+                if op == 0 {
+                    field = 0xffff - field
+                } else if op == 3 && lane != index {
+                    field = (OLD >> pos) & 0xffff
+                }
+                value |= field << pos
+            }
+            out.push(Case { word, x2: value, rejected: op == 1 || lane >= count })
+        }
+    }
+}
+
+priv fn branches(mut out: Vec<Case>) {
+    // Each mask is indexed by the four-bit NZCV input in numeric order.
+    let taken: [u32; 16] = [
+        0xf0f0, 0x0f0f, 0xcccc, 0x3333, 0xff00, 0x00ff, 0xaaaa, 0x5555,
+        0x0c0c, 0xf3f3, 0xaa55, 0x55aa, 0x0a05, 0xf5fa, 0xffff, 0xffff,
+    ]
+    for code in 0..16 {
+        for flags in 0..16 {
+            let nzcv = flags.to_u32() << 28
+            let hit = ((taken[code] >> flags.to_u32()) & 1) != 0
+            out.push(Case {
+                word: 0x54ffffc0 | code.to_u32(), before: nzcv, after: nzcv,
+                pc: if hit { 0xff8 } else { 0x1004 },
+            })
+        }
+    }
+    for op in 0..2 {
+        let nonzero = op == 1
+        for bit in 0..64 {
+            let set = bit == 63 || bit == 32 || bit == 31 || bit == 0
+            let word = 0x36000041 | (op.to_u32() << 24) | ((bit / 32).to_u32() << 31) | ((bit % 32).to_u32() << 19)
+            out.push(Case { word, pc: if nonzero == set { 0x1008 } else { 0x1004 } })
+        }
+        for sf in 0..2 {
+            let word = 0x34000040 | (op.to_u32() << 24) | (sf.to_u32() << 31)
+            out.push(Case { word: word | 1, pc: if nonzero { 0x1008 } else { 0x1004 } })
+            out.push(Case { word: word | 31, pc: if nonzero { 0x1004 } else { 0x1008 } })
+        }
+    }
+    out.push(Case { word: 0x17fffffe, pc: 0xff8 })
+    out.push(Case { word: 0x97fffffe, pc: 0xff8, link: 0x1004 })
+    out.push(Case { word: 0xd61f03c0, pc: 0x2000 })
+    out.push(Case { word: 0xd63f03c0, pc: 0x2000, link: 0x1004 })
+    out.push(Case { word: 0xd65f03c0, pc: 0x2000 })
+}
+
+@derive(Copy)
+priv struct Instructions {}
+
+@derive(Eq, Hash)
+priv struct State {
+    priv input: Option<Case> = .None,
+    priv cpu: arm64.Cpu,
+    priv outcome: arm64.Outcome = .Unsupported,
+}
+
+impl verify.Named<Case> for Instructions {
+    fn action_name(_m: Self, c: Case) -> str { "word ${c.word}, flags ${c.before}" }
+}
+
+impl verify.Model<State, Case> for Instructions {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State { cpu: fixture(FLAGS) }) }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Case>) {
+        if s.input is .Some(_) { return }
+        for sf in 0..2 {
+            for kind in 0..4 { shifts(mut out, sf.to_u32(), kind.to_u32()) }
+            moves(mut out, sf.to_u32())
+        }
+        branches(mut out)
+    }
+
+    fn step(_m: Self, s: State, c: Case) -> Option<State> {
+        let cpu = s.cpu.clone()
+        cpu.nzcv = c.before
+        let outcome = arm64.step(mut cpu, c.word)
+        .Some(State { input: .Some(c), cpu: move cpu, outcome })
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let .Some(c) = s.input else { return }
+        let expected = fixture(c.before)
+        let outcome: arm64.Outcome = if c.rejected { .Unsupported } else { .Advanced }
+        if !c.rejected {
+            expected.x[2] = c.x2
+            expected.x[30] = c.link
+            expected.nzcv = c.after
+            expected.pc = c.pc
+        }
+        if s.cpu != expected || s.outcome != outcome {
+            broken.push(verify.FailureId.invariant("integer", .Custom("word ${c.word}, flags ${c.before}")))
+        }
+    }
+}
+
+test "all shift counts, wide move lanes and branch conditions on fixed operand patterns" {
+    let result = verify.spec<Instructions, State, Case>(Instructions {}).try_explore(.{ name: "integer" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert edges == 6573
+        assert states == 6574
+        assert depth == 1
+    } else {
+        assert false
+    }
+}

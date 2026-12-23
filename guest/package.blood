@@ -1,0 +1,6 @@
+Package {
+    name: "guest"
+    entry: "guest.main"
+    deps: [Dep { name: "arm64" }]
+    caps: [.Stdio, .Fs]
+}

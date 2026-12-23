@@ -1,0 +1,99 @@
+namespace arm64
+
+// A structure moves one or more elements in each of up to four successive
+// registers. LD1/ST1 use register-major order. LD2..4/ST2..4 use lane-major.
+@derive(Copy)
+priv struct VmLayout {
+    priv registers: u64,
+    priv width: u64,
+    priv lanes: u64 = 1,
+    priv first: u64 = 0,
+    priv interleave: bool = false,
+    priv replicate: bool = false,
+}
+
+priv fn vm_layout(w: u64, q: bool, load: bool) -> Option<VmLayout> {
+    let size = (w >> 10) & 3
+    let opcode = (w >> 12) & 15
+    let r = (w >> 21) & 1
+    let layout = VmLayout { registers: 1, width: 1 << size }
+    if (w & 0x1000000) == 0 {
+        if r != 0 { return .None }
+        layout.registers = match opcode {
+            0 | 2 => 4,
+            4 | 6 => 3,
+            8 | 10 => 2,
+            7 => 1,
+            _ => return .None,
+        }
+        layout.interleave = opcode % 4 == 0
+        layout.lanes = (if q { 16 } else { 8 }) / layout.width
+        if layout.interleave && layout.lanes == 1 { return .None }
+    } else {
+        layout.registers = 1 + (opcode & 2) + r
+        let scale = opcode / 4
+        if scale == 3 {
+            if !load || (opcode & 1) != 0 { return .None }
+            layout.replicate = true
+        } else {
+            // Q:S:size encodes the byte position. For D the low bit marks
+            // the width instead of contributing to the position.
+            let pos: u64 = (if q { 8 } else { 0 }) + 4 * (opcode & 1) + size
+            layout.width = if scale == 2 && size == 1 { 8 } else { 1 << scale }
+            if layout.width == 8 { pos -= 1 }
+            if pos % layout.width != 0 { return .None }
+            layout.first = pos / layout.width
+        }
+    }
+    .Some(layout)
+}
+
+priv fn vector_transfer(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32) -> Tick {
+    let w = word.to_u64()
+    let post = (w & 0x800000) != 0
+    let q = (w & 0x40000000) != 0
+    let load = (w & 0x400000) != 0
+    let rm = (w >> 16) & 31
+    if !post && rm != 0 { return .Unsupported { word } }
+    let .Some(layout) = vm_layout(w, q, load) else { return .Unsupported { word } }
+    let rn = (w >> 5) & 31
+    let original = if rn == 31 { cpu.sp } else { cpu.x[rn] }
+    let address = untag(original, cpu.data_tbi)
+    let count = layout.width * layout.lanes * layout.registers
+    let access: Access = if load { .Load } else { .Store }
+    // Require at most element alignment. Probe the entire range before
+    // modifying the first register or byte, including spans ending at MAX.
+    if cpu.strict && address % layout.width != 0 {
+        return .Faulted { fault: Fault { kind: .Alignment, address, width: layout.width, access } }
+    }
+    if validate_span(perms, base, address, count, access, false) is .Some(fault) {
+        return .Faulted { fault }
+    }
+    let bits = layout.width * 8
+    for reg in 0..layout.registers {
+        let v = ((w & 31) + reg) % 32
+        if load && !q && (w & 0x1000000) == 0 { cpu.v[2 * v + 1] = 0 }
+        for element in 0..layout.lanes {
+            let item = if layout.interleave { element * layout.registers + reg } else { reg * layout.lanes + element }
+            let offset = address - base + item * layout.width
+            let index = layout.first + element
+            if load {
+                let value = read_le(data, offset, layout.width)
+                if layout.replicate {
+                    vm_fill(mut cpu, v, q, vm_repeat(value, bits))
+                } else {
+                    set_lane(mut cpu, v, bits, index, value)
+                }
+            } else {
+                write_le(mut data, offset, layout.width, lane(cpu, v, bits, index))
+            }
+        }
+    }
+    if post {
+        let increment = if rm == 31 { count } else { cpu.x[rm] }
+        let next = original.wrapping_add(increment)
+        if rn == 31 { cpu.sp = next } else { cpu.x[rn] = next }
+    }
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}

@@ -1,0 +1,73 @@
+namespace arm64
+
+test "BL and BLR link the sequential PC and take the old branch target" {
+    let cpu = Cpu { pc: 0xfffffffffffffffc, nzcv: 0x60000000 }
+    assert step(mut cpu, 0x94000002) == .Advanced // bl +8
+    assert cpu.pc == 4
+    assert cpu.x[30] == 0
+    assert step(mut cpu, 0xd63f03c0) == .Advanced // blr x30
+    assert cpu.pc == 0
+    assert cpu.x[30] == 8
+    assert step(mut cpu, 0xd65f03c0) == .Advanced // ret
+    assert cpu.pc == 8
+    assert step(mut cpu, 0xd61f03e0) == .Advanced // br xzr
+    assert cpu.pc == 0
+    assert cpu.x[30] == 8
+    assert cpu.nzcv == 0x60000000
+}
+
+test "PC-relative targets include most negative and positive displacements" {
+    let cpu = Cpu { pc: 0x8000000 }
+    assert step(mut cpu, 0x16000000) == .Advanced // b -2^27
+    assert cpu.pc == 0
+    assert step(mut cpu, 0x15ffffff) == .Advanced // b +2^27-4
+    assert cpu.pc == 0x7fffffc
+    cpu.pc = 0x100000
+    assert step(mut cpu, 0x54800001) == .Advanced // b.ne -2^20
+    assert cpu.pc == 0
+    assert step(mut cpu, 0x547fffe0) == .Advanced // b.eq +2^20-4, untaken
+    assert cpu.pc == 4
+    assert step(mut cpu, 0x547fffe1) == .Advanced // b.ne +2^20-4
+    assert cpu.pc == 0x100000
+    cpu.pc = 0x8000
+    assert step(mut cpu, 0x36040000) == .Advanced // tbz w0, #0, -2^15
+    assert cpu.pc == 0
+    assert step(mut cpu, 0x3603ffe0) == .Advanced // tbz w0, #0, +2^15-4
+    assert cpu.pc == 0x7ffc
+    cpu.pc = 0
+    assert step(mut cpu, 0x17ffffff) == .Advanced // b -4
+    assert cpu.pc == 0xfffffffffffffffc
+}
+
+test "compare and test branches respect width, split bit number and ZR" {
+    let cpu = Cpu { pc: 16, sp: 9, nzcv: 0xf0000000 }
+    cpu.x[0] = 0x8000000100000000
+    assert step(mut cpu, 0x34ffff80) == .Advanced // cbz w0, -16
+    assert cpu.pc == 0
+    assert step(mut cpu, 0xb5000040) == .Advanced // cbnz x0, +8
+    assert cpu.pc == 8
+    assert step(mut cpu, 0x35ffffdf) == .Advanced // cbnz wzr, -8
+    assert cpu.pc == 12
+    assert step(mut cpu, 0xb7ffffc0) == .Advanced // tbnz x0, #63, -8
+    assert cpu.pc == 4
+    assert step(mut cpu, 0xb7000040) == .Advanced // tbnz x0, #32, +8
+    assert cpu.pc == 12
+    assert step(mut cpu, 0x36ffffc0) == .Advanced // tbz w0, #31, -8
+    assert cpu.pc == 4
+    assert cpu.sp == 9
+    assert cpu.nzcv == 0xf0000000
+}
+
+test "adjacent branch and system encodings preserve the entire state" {
+    let original = Cpu { pc: 0x1234, nzcv: 0xf0000000, sp: 1 }
+    original.x[30] = 7
+    let cpu = original.clone()
+    let words: [u32; 6] = [
+        0x54000010, 0x55000000, 0xd61f0001, // BC.cond, reserved, BR with nonzero low field
+        0xd65f0bff, 0xd69f03e0, 0xd4000001, // RETAA, ERET, SVC
+    ]
+    for word in words {
+        assert step(mut cpu, word) == .Unsupported
+        assert cpu == original
+    }
+}

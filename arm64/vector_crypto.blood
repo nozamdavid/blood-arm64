@@ -1,0 +1,62 @@
+namespace arm64
+
+// Strip only operand fields. In particular bits 20..16 are opcode bits for
+// two-register AES/SHA, and bits 15..10 are all immediate bits for XAR.
+priv fn crypto_opcode(word: u32) -> u32 {
+    if (word & 0xffe00000) == 0xce800000 { return 0xce800000 }
+    if (word & 0xffc08000) == 0xce000000 { return word & 0xffe08000 }
+    if (word & 0xffe00000) == 0x5e200000 || (word & 0xffe00000) == 0x4e200000 ||
+        (word & 0xffe00000) == 0xcec00000 {
+        return word & 0xfffffc00
+    }
+    word & 0xffe0fc00
+}
+
+priv fn crypto_requirement(op: u32) -> u64 {
+    match op {
+        0x4e284800 | 0x4e285800 | 0x4e286800 | 0x4e287800 => 1,
+        0x0ee0e000 | 0x4ee0e000 => 2,
+        0x5e000000 | 0x5e001000 | 0x5e002000 | 0x5e003000 | 0x5e280800 | 0x5e281800 => 4,
+        0x5e004000 | 0x5e005000 | 0x5e006000 | 0x5e282800 => 8,
+        // The EL0 profile requires SHA256 whenever SHA512 is advertised.
+        0xce608000 | 0xce608400 | 0xce608800 | 0xcec08000 => 72,
+        0xce000000 | 0xce200000 | 0xce608c00 | 0xce800000 => 128,
+        _ => 0,
+    }
+}
+
+priv fn crypto_read(cpu: Cpu, reg: u64) -> [u64; 2] {
+    [cpu.v[reg * 2], cpu.v[reg * 2 + 1]]
+}
+
+priv fn vector_crypto(mut cpu: Cpu, word: u32) -> Outcome {
+    let op = crypto_opcode(word)
+    let required = crypto_requirement(op)
+    if required == 0 || (cpu.isa & required) != required { return .Unsupported }
+
+    // Snapshot the input vectors before any write, even for Rd == Rn/Rm/Ra.
+    let rd = (word & 31).to_u64()
+    let d = crypto_read(cpu, rd)
+    let n = crypto_read(cpu, ((word >> 5) & 31).to_u64())
+    let m = crypto_read(cpu, ((word >> 16) & 31).to_u64())
+    let out: [u64; 2] = match required {
+        1 => {
+            let inverse = (op & 0x1000) != 0
+            if (op & 0x2000) == 0 { aes_round(d, n, inverse) } else { aes_mix(n, inverse) }
+        },
+        2 => {
+            let index = ((word >> 30) & 1).to_u64()
+            polynomial_product(n[index], m[index])
+        },
+        4 | 8 => sha32(op, d, n, m),
+        72 => sha64(op, d, n, m),
+        _ => {
+            let a = crypto_read(cpu, ((word >> 10) & 31).to_u64())
+            sha3_lanes(op, n, m, a, ((word >> 10) & 63).to_u64())
+        },
+    }
+    cpu.v[2 * rd] = out[0]
+    cpu.v[2 * rd + 1] = out[1]
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}

@@ -1,0 +1,64 @@
+namespace arm64.vi_tests
+
+test "64-bit saturated addition clamps both signs and leaves sticky QC" {
+    let c = arm64.Cpu { fpsr: 17 }
+    c.v[2] = 0x7fffffffffffffff
+    c.v[3] = 0x8000000000000000
+    c.v[4] = 1
+    c.v[5] = std.u64.MAX
+    assert arm64.step(mut c, 0x4ee20c20) == .Advanced // sqadd v0.2d,v1.2d,v2.2d
+    assert c.v[0] == c.v[2] && c.v[1] == c.v[3]
+    assert c.fpsr == 0x08000011
+    c.v[4] = 0
+    c.v[5] = 0
+    assert arm64.step(mut c, 0x4ee20c20) == .Advanced
+    assert c.fpsr == 0x08000011
+}
+
+test "scalar doubling multiply high saturates min times min and clears other lanes" {
+    let c = arm64.Cpu {}
+    c.v[0] = 0xffffffff80000000
+    c.v[1] = std.u64.MAX
+    assert arm64.step(mut c, 0x7ea0b400) == .Advanced // sqrdmulh s0,s0,s0
+    assert c.v[0] == 0x7fffffff && c.v[1] == 0
+    assert c.fpsr == 0x08000000
+}
+
+test "signed narrowing to upper half preserves aliased low bytes" {
+    let c = arm64.Cpu {}
+    c.v[0] = 0x0180ff7fffff0001
+    c.v[1] = 0x00000042007fff80
+    assert arm64.step(mut c, 0x4e214800) == .Advanced // sqxtn2 v0.16b,v0.8h
+    assert c.v[0] == 0x0180ff7fffff0001
+    assert c.v[1] == 0x00427f807f80ff01
+    assert c.fpsr == 0x08000000
+}
+
+test "signed and unsigned dot accumulate modulo word width only with DotProd" {
+    let c = arm64.Cpu { isa: 255 }
+    c.v[0] = 0x00000001ffffffff
+    c.v[1] = 123
+    c.v[2] = 0x01010101ffffffff
+    c.v[4] = 0x0101010101010101
+    let before = c.clone()
+    assert arm64.step(mut c, 0x0e829420) == .Unsupported
+    assert c == before
+    c.isa |= 512
+    assert arm64.step(mut c, 0x0e829420) == .Advanced // sdot v0.2s,v1.8b,v2.8b
+    assert c.v[0] == 0x00000005fffffffb && c.v[1] == 0
+    assert arm64.step(mut c, 0x2e829420) == .Advanced // udot v0.2s,v1.8b,v2.8b
+    assert c.v[0] == 0x00000009000003f7
+    assert c.fpsr == 0
+}
+
+test "reserved SIMD sizes reject without changing flags, counters or vectors" {
+    let c = arm64.Cpu.el0()
+    c.v[0] = std.u64.MAX
+    c.fpsr = 0x08000000
+    let before = c.clone()
+    let words: [u32; 4] = [0x0ee28420, 0x4ee21420, 0x5e228420, 0x4ee14800]
+    for word in words {
+        assert arm64.step(mut c, word) == .Unsupported
+        assert c == before
+    }
+}

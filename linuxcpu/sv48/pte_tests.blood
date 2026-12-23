@@ -1,0 +1,63 @@
+namespace sv48
+
+// 10 flag bits x four levels x three access kinds, plus a unique root.
+priv const CASES: u64 = 12288
+
+@derive(Copy, Eq, Hash)
+priv struct Check {
+    priv key: u64,
+    priv accepted: bool,
+}
+
+@derive(Copy)
+priv struct Permissions {}
+
+impl verify.Named<u64> for Permissions {
+    fn action_name(_m: Self, key: u64) -> str { "PTE case $key" }
+}
+
+impl verify.Model<Check, u64> for Permissions {
+    fn init(_m: Self, mut out: Vec<Check>) { out.push(Check { key: CASES, accepted: false }) }
+    fn actions(_m: Self, s: Check, mut out: Vec<u64>) {
+        if s.key == CASES {
+            for i in 0..CASES { out.push(i) }
+        }
+    }
+
+    fn step(_m: Self, _s: Check, key: u64) -> Option<Check> {
+        let pte = 0x12345000 | (key % 1024)
+        .Some(Check { key, accepted: allowed(pte, key / 1024 % 4, (key / 4096).to_u32()) })
+    }
+
+    fn check(_m: Self, s: Check, mut broken: Vec<verify.FailureId>) {
+        if s.key == CASES { return }
+        let v = s.key % 2 == 1
+        let r = s.key / 2 % 2 == 1
+        let w = s.key / 4 % 2 == 1
+        let x = s.key / 8 % 2 == 1
+        let user = s.key / 16 % 2 == 1
+        let accessed = s.key / 64 % 2 == 1
+        let dirty = s.key / 128 % 2 == 1
+        let leaf = (s.key % 4096) >= 3072
+        let expected = if leaf {
+            let permits = if s.key < 4096 { r } else if s.key < 8192 { w && dirty } else { x }
+            v && user && accessed && (!w || r) && permits
+        } else {
+            v && !r && !w && !x
+        }
+        if s.accepted != expected {
+            broken.push(verify.FailureId.invariant("pte", .Custom("PTE case ${s.key}")))
+        }
+    }
+}
+
+test "all low PTE bits, walk levels and CPU accesses agree with ABI 7" {
+    let result = verify.spec<Permissions, Check, u64>(Permissions {}).try_explore(.{ name: "pte" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert edges == CASES
+        assert states == CASES + 1
+    } else {
+        assert false
+    }
+}

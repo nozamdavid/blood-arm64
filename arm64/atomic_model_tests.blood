@@ -1,0 +1,144 @@
+namespace arm64.atomic_tests
+
+// Execute raw assembled STXR/STXP and CAS/CASP instructions. Vary the
+// reservation or comparison, the denied byte, and alignment independently.
+@derive(Copy, Eq, Hash)
+priv struct AtomicCase {
+    priv form: u64,
+    priv mode: u64,
+    priv denied: u64,
+    priv shifted: bool,
+}
+
+priv fn atomic_word(c: AtomicCase) -> u32 {
+    let store: [u32; 6] = [0x08027c04, 0x48027c04, 0x88027c04, 0xc8027c04, 0x88221404, 0xc8221404]
+    let cas: [u32; 6] = [0x08a27c04, 0x48a27c04, 0x88a27c04, 0xc8a27c04, 0x08227c04, 0x48227c04]
+    if c.mode < 4 { store[c.form] } else { cas[c.form] }
+}
+
+priv fn total_bytes(c: AtomicCase) -> u64 {
+    let widths: [u64; 6] = [1, 2, 4, 8, 8, 16]
+    widths[c.form]
+}
+
+@derive(Eq, Hash)
+priv struct AtomicState {
+    priv input: Option<AtomicCase> = .None,
+    priv cpu: arm64.Cpu = arm64.Cpu { strict: false, nzcv: 0xb0000000 },
+    priv data: [u8; 40] = [0; 40],
+    priv outcome: arm64.Tick = .InvalidMap,
+}
+
+priv fn prepare(c: AtomicCase) -> AtomicState {
+    let s = AtomicState { input: .Some(c) }
+    let word = atomic_word(c)
+    for i in 0..4 { s.data[i] = (word >> (8 * i).to_u32()).to_u8() }
+    let start: u64 = if c.shifted { 17 } else { 16 }
+    s.cpu.x[0] = start
+    s.cpu.x[4] = 0x1111111111111111
+    s.cpu.x[5] = 0x2222222222222222
+    if c.mode != 0 {
+        s.cpu.exclusive_address = if c.mode == 1 { 32 } else { start }
+        s.cpu.exclusive_size = total_bytes(c)
+        if c.mode == 2 { s.cpu.exclusive_size = if total_bytes(c) == 1 { 2 } else { 1 } }
+        s.cpu.exclusive_low = 77
+        s.cpu.exclusive_high = 88
+    }
+    if c.mode < 4 { s.cpu.x[2] = 255 }
+    if c.mode == 5 {
+        // A pair differs only in the second lane.
+        if c.form < 4 { s.cpu.x[2] = 1 } else { s.cpu.x[3] = 1 }
+    }
+    if c.mode == 6 { s.cpu.isa = 0 }
+    s
+}
+
+priv fn predict(c: AtomicCase) -> AtomicState {
+    let s = prepare(c)
+    let width = total_bytes(c)
+    let start = s.cpu.x[0]
+    let miss = c.mode < 3
+    let cas = c.mode >= 4
+    let blocked = 16 + c.denied % 16
+    let in_range = c.denied != 32 && blocked >= start && blocked < start + width
+    let fault = arm64.Fault { access: .Store, kind: .Permission, address: start, width }
+    if c.mode == 6 {
+        s.outcome = .Unsupported { word: atomic_word(c) }
+    } else if c.shifted && width > 1 {
+        fault.kind = .Alignment
+        s.outcome = .Faulted { fault }
+    } else if !miss && in_range && (cas || c.denied < 16) {
+        if c.denied >= 16 { fault.access = .Load }
+        s.outcome = .Faulted { fault }
+    } else {
+        s.outcome = .Advanced
+        s.cpu.pc = 4
+        if !cas {
+            s.cpu.exclusive_size = 0
+            s.cpu.exclusive_address = 0
+            s.cpu.exclusive_low = 0
+            s.cpu.exclusive_high = 0
+            s.cpu.x[2] = if miss { 1 } else { 0 }
+        } else {
+            s.cpu.x[2] = 0
+            if c.form >= 4 { s.cpu.x[3] = 0 }
+        }
+        if c.mode == 3 || c.mode == 4 {
+            for i in 0..width {
+                s.data[start + i] = if c.form >= 4 && i >= width / 2 { 0x22 } else { 0x11 }
+            }
+        }
+    }
+    s
+}
+
+@derive(Copy)
+priv struct AtomicModel {}
+
+impl verify.Named<AtomicCase> for AtomicModel {
+    fn action_name(_m: Self, c: AtomicCase) -> str { "word ${atomic_word(c)}" }
+}
+
+impl verify.Model<AtomicState, AtomicCase> for AtomicModel {
+    fn init(_m: Self, mut out: Vec<AtomicState>) { out.push(AtomicState {}) }
+
+    fn actions(_m: Self, s: AtomicState, mut out: Vec<AtomicCase>) {
+        if s.input is .Some(_) { return }
+        for form in 0..6 {
+            for mode in 0..7 {
+                for denied in 0..33 {
+                    out.push(AtomicCase { form, mode, denied, shifted: false })
+                    out.push(AtomicCase { form, mode, denied, shifted: true })
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, _s: AtomicState, c: AtomicCase) -> Option<AtomicState> {
+        let s = prepare(c)
+        let perms: [u8; 40] = [7; 40]
+        if c.denied < 32 { perms[16 + c.denied % 16] = if c.denied < 16 { 5 } else { 6 } }
+        s.outcome = arm64.tick(mut s.cpu, mut s.data, perms, 0)
+        .Some(move s)
+    }
+
+    fn check(_m: Self, s: AtomicState, mut broken: Vec<verify.FailureId>) {
+        let .Some(c) = s.input else { return }
+        if s != predict(c) {
+            broken.push(verify.FailureId.invariant("atomic", .Custom(
+                "form=${c.form} mode=${c.mode} denied=${c.denied} shifted=${c.shifted}")))
+        }
+    }
+}
+
+test "STXR STXP CAS CASP obey monitor, alignment and byte permissions before commit" {
+    let result = verify.spec<AtomicModel, AtomicState, AtomicCase>(AtomicModel {}).try_explore(.{ name: "atomic" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert edges == 2772
+        assert states == 2773
+        assert depth == 1
+    } else {
+        assert false
+    }
+}

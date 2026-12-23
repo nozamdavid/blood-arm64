@@ -1,0 +1,157 @@
+namespace arm64.vector_fp_tests
+
+// FMUL and FMULX by element can reuse either source as the destination.
+// A unit multiplicand makes the expected lane value bit-for-bit observable.
+// The second fixture distinguishes signed 2.0 from invalid-operation NaN.
+@derive(Copy, Eq, Hash)
+priv struct Sample {
+    priv form: u32,
+    priv size: u32,
+    priv hl: u32,
+    priv rd: u32,
+    priv mulx: bool,
+    priv exceptional: bool,
+}
+
+priv fn encode(s: Sample) -> u32 {
+    let prefixes: [u32; 3] = [0x0f029020, 0x4f029020, 0x5f029020]
+    let word = prefixes[s.form.to_u64()] | (s.size << 22) | s.rd
+    word |= (s.hl & 1) << 21
+    word |= (s.hl >> 1) << 11
+    if s.mulx { word |= 0x20000000 }
+    word
+}
+
+priv fn fixture(s: Sample) -> arm64.Cpu {
+    let cpu = arm64.Cpu { pc: 0x1000, sp: 77, fpsr: 0x08000000, nzcv: 0xf0000000 }
+    cpu.v[0] = 123
+    cpu.v[1] = 456
+    if s.size == 3 {
+        cpu.v[2] = if s.exceptional { 0x7ff0000000000000 } else { 0x3ff0000000000000 }
+        cpu.v[4] = if s.exceptional { 0x8000000000000000 } else { 0x4000000000000000 }
+        cpu.v[5] = if s.exceptional { 0x8000000000000000 } else { 0xc010000000000000 }
+    } else {
+        cpu.v[2] = if s.exceptional { 0x7f8000007f800000 } else { 0x3f8000003f800000 }
+        cpu.v[4] = if s.exceptional { 0x8000000080000000 } else { 0xc080000040000000 }
+        cpu.v[5] = if s.exceptional { 0x8000000080000000 } else { 0x3f00000041000000 }
+    }
+    cpu.v[3] = cpu.v[2]
+    cpu
+}
+
+@derive(Eq, Hash)
+priv struct ResultState {
+    priv sample: Option<Sample> = .None,
+    priv cpu: arm64.Cpu = arm64.Cpu {},
+    priv status: arm64.Outcome = .Unsupported,
+}
+
+priv fn expected(s: Sample) -> ResultState {
+    let state = ResultState { sample: .Some(s), cpu: fixture(s) }
+    if s.size < 2 || (s.size == 3 && (s.form == 0 || s.hl % 2 != 0)) { return state }
+    let singles: [u64; 4] = [0x40000000, 0xc0800000, 0x41000000, 0x3f000000]
+    let doubles: [u64; 2] = [0x4000000000000000, 0xc010000000000000]
+    let index = s.hl.to_u64()
+    let x = if s.size == 3 { doubles[index / 2] } else { singles[index] }
+    if s.exceptional {
+        if s.mulx {
+            x = if s.size == 3 { 0xc000000000000000 } else { 0xc0000000 }
+        } else {
+            x = if s.size == 3 { 0x7ff8000000000000 } else { 0x7fc00000 }
+            state.cpu.fpsr |= 1
+        }
+    }
+    if s.size == 2 && s.form != 2 { x |= x << 32 }
+    let low = 2 * s.rd.to_u64()
+    state.cpu.v[low] = x
+    state.cpu.v[low + 1] = if s.form == 1 { x } else { 0 }
+    state.cpu.pc += 4
+    state.status = .Advanced
+    state
+}
+
+@derive(Copy)
+priv struct Indexed {}
+
+impl verify.Named<Sample> for Indexed {
+    fn action_name(_m: Self, s: Sample) -> str { "multiply ${encode(s)}" }
+}
+
+impl verify.Model<ResultState, Sample> for Indexed {
+    fn init(_m: Self, mut out: Vec<ResultState>) { out.push(ResultState {}) }
+    fn actions(_m: Self, s: ResultState, mut out: Vec<Sample>) {
+        if s.sample is .Some(_) { return }
+        for form in 0..3 {
+            for size in 0..4 {
+                for hl in 0..4 {
+                    for rd in 0..3 {
+                        for mode in 0..4 {
+                            out.push(Sample {
+                                form: form.to_u32(), size: size.to_u32(), hl: hl.to_u32(),
+                                rd: rd.to_u32(), mulx: mode % 2 == 1, exceptional: mode >= 2,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn step(_m: Self, _s: ResultState, a: Sample) -> Option<ResultState> {
+        let cpu = fixture(a)
+        let status = arm64.step(mut cpu, encode(a))
+        .Some(ResultState { sample: .Some(a), cpu: move cpu, status })
+    }
+    fn check(_m: Self, s: ResultState, mut broken: Vec<verify.FailureId>) {
+        let .Some(a) = s.sample else { return }
+        if s != expected(a) {
+            broken.push(verify.FailureId.invariant("indexed", .Custom("word=${encode(a)} exceptional=${a.exceptional}")))
+        }
+    }
+}
+
+test "all FMUL and FMULX indexed shapes preserve aliases and reject reserved forms" {
+    let result = verify.spec<Indexed, ResultState, Sample>(Indexed {}).try_explore(.{ name: "indexed" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert edges == 576
+        assert states == 577
+        assert depth == 1
+    } else {
+        assert false
+    }
+}
+
+test "vector reciprocal estimates collect exceptions across lanes and preserve prior flags" {
+    let cpu = arm64.Cpu { fpsr: 0x8000000 }
+    cpu.v[2] = 0x800000003f800000
+    cpu.v[3] = 0xbf8000007f800000
+    assert arm64.step(mut cpu, 0x6ea1d820) == .Advanced // frsqrte v0.4s, v1.4s
+    assert cpu.v[0] == 0xff8000003f7f8000
+    assert cpu.v[1] == 0x7fc0000000000000
+    assert cpu.fpsr == 0x8000003
+    assert arm64.step(mut cpu, 0x0ea1d820) == .Advanced // frecpe v0.2s, v1.2s
+    assert cpu.v[0] == 0xff8000003f7f8000
+    assert cpu.v[1] == 0
+    assert cpu.fpsr == 0x8000003
+}
+
+test "FCVTXN2 preserves low half and only jams inexact lanes" {
+    let cpu = arm64.Cpu { fpcr: 0x400000, fpsr: 16 }
+    cpu.v[0] = 0xfedcba9876543210
+    cpu.v[2] = 0x3ff0000000000000
+    cpu.v[3] = 0x3ff0000000000001
+    assert arm64.step(mut cpu, 0x6e616820) == .Advanced
+    assert cpu.v[0] == 0xfedcba9876543210
+    assert cpu.v[1] == 0x3f8000013f800000
+    assert cpu.fpcr == 0x400000
+    assert cpu.fpsr == 16
+}
+
+test "FRSQRTS scales before final rounding to avoid spurious overflow" {
+    let cpu = arm64.Cpu {}
+    cpu.v[2] = 0x5f800000
+    cpu.v[4] = 0xdf800000
+    assert arm64.step(mut cpu, 0x5ea2fc20) == .Advanced
+    assert cpu.v[0] == 0x7f000000
+    assert cpu.fpsr == 16
+}

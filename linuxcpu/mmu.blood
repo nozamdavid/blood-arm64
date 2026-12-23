@@ -1,0 +1,37 @@
+namespace linuxcpu
+
+priv const LOAD: u32 = 0
+priv const STORE: u32 = 1
+priv const FETCH: u32 = 2
+
+// One translation per access kind, discarded on every return to the kernel.
+// Cache page bases only. Fetch always reads the current instruction from RAM.
+@derive(Copy)
+priv struct Mmu {
+    priv base: u64,
+    priv pgd: u64,
+    priv size: u64,
+    priv vpn: [u64; 3] = [std.u64.MAX; 3],
+    priv page: [u32; 3] = [0; 3],
+}
+
+priv fn translate(mut mmu: Mmu, va: u64, access: u32) -> Option<u32> needs { Ram } {
+    if va >> 48 != 0 { return .None }
+    let slot = access.to_u64()
+    let vpn = va >> 12
+    let offset = va.to_u32() & 4095
+    if mmu.vpn[slot] == vpn { return .Some(mmu.page[slot] + offset) }
+    // phys_base may be a negative bias represented modulo 2^64.
+    let page = mmu.base.wrapping_add(mmu.pgd)
+    for level in 0..4 {
+        if (page & 4095) != 0 || page > mmu.size - 4096 { return .None }
+        let index = (va >> (39 - 9 * level)) & 511
+        let pte = read64(page.to_u32() + 8 * index.to_u32())
+        if !sv48.allowed(pte, level, access) { return .None }
+        page = mmu.base.wrapping_add(((pte >> 10) & 0xfffffffffff) << 12)
+    }
+    if page > mmu.size - 4096 { return .None }
+    mmu.vpn[slot] = vpn
+    mmu.page[slot] = page.to_u32()
+    .Some(page.to_u32() + offset)
+}

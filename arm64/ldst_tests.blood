@@ -1,0 +1,117 @@
+namespace arm64.tests
+
+test "signed byte, half and word loads extend to the selected destination" {
+    let m = arm64.Machine {
+        data: [
+            0x22, 0xc8, 0xa0, 0x38, // ldrsb x2, [x1, w0, sxtw]
+            0x22, 0xec, 0xdf, 0x78, // ldrsh w2, [x1, #-2]!
+            0xfe, 0x47, 0x80, 0xb8, // ldrsw x30, [sp], #4
+            0xe3, 0x13, 0x7f, 0x69, // ldpsw x3, x4, [sp, #-8]
+            0x21, 0x80, 0x34, 0x12, 0, 0, 0, 0x80,
+        ],
+        perms: [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1],
+    }
+    m.cpu.x[0] = 0x12345678ffffffff
+    m.cpu.x[1] = 18
+    m.cpu.sp = 20
+    assert m.tick() == .Advanced
+    assert m.cpu.x[2] == 0xffffffffffffff80
+    assert m.tick() == .Advanced
+    assert m.cpu.x[1] == 16
+    assert m.cpu.x[2] == 0xffff8021
+    assert m.tick() == .Advanced
+    assert m.cpu.sp == 24
+    assert m.cpu.x[30] == 0xffffffff80000000
+    assert m.tick() == .Advanced
+    assert m.cpu.x[3] == 0x12348021
+    assert m.cpu.x[4] == 0xffffffff80000000
+    assert m.cpu.sp == 24
+}
+
+test "misaligned post-index leaves the base intact unless the transfer retires" {
+    let m = arm64.Machine {
+        data: [0x22, 0xb4, 0x1f, 0xf8, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        perms: [4, 4, 4, 4, 0, 2, 2, 2, 2, 2, 2, 2, 2],
+    }
+    m.cpu.x[1] = 5
+    m.cpu.x[2] = 0x1122334455667788
+    let before = m.snapshot()
+    assert m.tick() == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Alignment, access: .Store, address: 5, width: 8,
+    } }
+    assert m == before.restore()
+    m.cpu.strict = false
+    assert m.tick() == .Advanced
+    assert m.cpu.x[1] == 0
+    assert m.data[5] == 0x88
+    assert m.data[12] == 0x11
+}
+
+test "prefetch has no data access, and legacy frames cannot consume SIMD" {
+    let m = arm64.Machine {
+        cpu: arm64.Cpu { extended: false },
+        data: [
+            0, 0, 0x80, 0xf9, // prfm [x0]
+            0, 0xf0, 0x9f, 0xf8, // prfum [x0, #-1]
+            0, 0x58, 0xa1, 0xf8, // prfm [x0, w1, uxtw #3]
+            0, 0, 0, 0xd8, // prfm literal
+            0x40, 0x84, 0xc0, 0xad, // ldp q0, q1, [x2,#16]!
+        ],
+        perms: [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+    }
+    m.cpu.x[0] = std.u64.MAX
+    assert m.run(4) == arm64.Run { stop: .Budget, retired: 4 }
+    let before = m.snapshot()
+    assert m.tick() == arm64.Tick.Unsupported { word: 0xadc08440 }
+    assert m == before.restore()
+}
+
+test "reserved or extension-only regular transfers reject before address checks" {
+    let words: [u32; 10] = [
+        0xdc000000, 0xe9000000, 0x69000000, 0x68400000, // literal, pair, STGP, LDNP signed
+        0xb9c00000, 0x7dc00000, 0x3c400800, // invalid signed W, SIMD width, SIMD unprivileged
+        0xf8800400, 0xf8600800, 0xf8200400, // post-index prefetch, invalid extend, LDRAA
+    ]
+    for word in words {
+        let m = arm64.Machine {
+            data: [word.to_u8(), (word >> 8).to_u8(), (word >> 16).to_u8(), (word >> 24).to_u8()],
+            perms: [4, 4, 4, 4],
+        }
+        let before = m.snapshot()
+        assert m.tick() == arm64.Tick.Unsupported { word }
+        assert m == before.restore()
+    }
+}
+
+test "post-index address overlap follows the chosen kwemu writeback order" {
+    // Constrained forms have implementation-dependent behavior. Follow
+    // kwemu's policy exactly, without relying on what a host CPU chooses.
+    let m = arm64.Machine {
+        data: [
+            0x21, 0x84, 0, 0xf8, // str x1, [x1], #8
+            0x21, 0x84, 0x40, 0xf8, // ldr x1, [x1], #8
+            0, 0, 0, 0, 0, 0, 0, 0,
+            42, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        perms: [4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1],
+    }
+    m.cpu.x[1] = 8
+    assert m.tick() == .Advanced
+    assert m.data[8] == 8
+    assert m.cpu.x[1] == 16
+    assert m.tick() == .Advanced
+    assert m.cpu.x[1] == 42
+}
+
+test "literal addressing wraps at 64 bits and a discarded load still checks access" {
+    let m = arm64.Machine {
+        data: [0xff, 0xff, 0xff, 0x58], // ldr xzr, .-4
+        perms: [4, 4, 4, 4],
+        cpu: arm64.Cpu { strict: false },
+    }
+    let before = m.snapshot()
+    assert m.tick() == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Bounds, access: .Load, address: 0xfffffffffffffffc, width: 8,
+    } }
+    assert m == before.restore()
+}

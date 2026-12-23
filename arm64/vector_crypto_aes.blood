@@ -1,0 +1,104 @@
+namespace arm64
+
+// Eight independent AES field elements per u64. Separating high and low
+// bits prevents a shift or a mask expansion from carrying into the next byte.
+priv const BYTE_ONES: u64 = 0x0101010101010101
+priv const BYTE_LOW: u64 = 0x7f7f7f7f7f7f7f7f
+
+priv fn aes_double(x: u64) -> u64 {
+    ((x & BYTE_LOW) << 1) ^ (((x >> 7) & BYTE_ONES) * 0x1b)
+}
+
+priv fn aes_mul(a: u64, b: u64) -> u64 {
+    let v = a
+    let result: u64 = 0
+    for bit in 0..8 {
+        result ^= v & (((b >> bit) & BYTE_ONES) * 255)
+        v = aes_double(v)
+    }
+    result
+}
+
+// x^254, including 0 -> 0. No data-dependent S-box lookup.
+priv fn aes_inverse(x: u64) -> u64 {
+    let power = aes_mul(x, x)
+    let result = power
+    for _i in 0..6 {
+        power = aes_mul(power, power)
+        result = aes_mul(result, power)
+    }
+    result
+}
+
+priv fn aes_rol1(x: u64) -> u64 {
+    ((x & BYTE_LOW) << 1) | ((x >> 7) & BYTE_ONES)
+}
+
+priv fn aes_substitute(x: u64, inverse: bool) -> u64 {
+    if inverse {
+        let r1 = aes_rol1(x)
+        let r3 = aes_rol1(aes_rol1(r1))
+        let r6 = aes_rol1(aes_rol1(aes_rol1(r3)))
+        return aes_inverse(r1 ^ r3 ^ r6 ^ (BYTE_ONES * 5))
+    }
+    let y = aes_inverse(x)
+    let r = y
+    let sum = y ^ (BYTE_ONES * 0x63)
+    for _i in 0..4 {
+        r = aes_rol1(r)
+        sum ^= r
+    }
+    sum
+}
+
+priv fn aes_round(d: [u64; 2], n: [u64; 2], inverse: bool) -> [u64; 2] {
+    let substituted: [u64; 2] = [
+        aes_substitute(d[0] ^ n[0], inverse),
+        aes_substitute(d[1] ^ n[1], inverse),
+    ]
+    let out: [u64; 2] = [0; 2]
+    for i in 0..16 {
+        let row = i % 4
+        let src = (i + row * (if inverse { 12 } else { 4 })) % 16
+        let byte = (substituted[src / 8] >> (8 * (src % 8))) & 255
+        out[i / 8] |= byte << (8 * (i % 8))
+    }
+    out
+}
+
+priv fn aes_column(column: u32, inverse: bool) -> u32 {
+    let v = column
+    if inverse {
+        let opposite = v ^ v.rotate_right(16)
+        v ^= aes_double(aes_double(opposite.to_u64())).to_u32()
+    }
+    let next = v.rotate_right(8)
+    let rest = next ^ v.rotate_right(16) ^ v.rotate_right(24)
+    rest ^ aes_double((v ^ next).to_u64()).to_u32()
+}
+
+priv fn aes_mix(n: [u64; 2], inverse: bool) -> [u64; 2] {
+    let out: [u64; 2] = [0; 2]
+    for i in 0..2 {
+        let low = aes_column(n[i].to_u32(), inverse)
+        let high = aes_column((n[i] >> 32).to_u32(), inverse)
+        out[i] = low.to_u64() | (high.to_u64() << 32)
+    }
+    out
+}
+
+// PMULL.P64 and PMULL2.P64 each select one pair of 64-bit polynomials.
+// Shift the multiplicand through two halves, XORing the terms into the sum.
+priv fn polynomial_product(a: u64, b: u64) -> [u64; 2] {
+    let lo = a
+    let hi: u64 = 0
+    let out: [u64; 2] = [0; 2]
+    for bit in 0..64 {
+        let mask = std.u64.MAX.wrapping_mul((b >> bit) & 1)
+        out[0] ^= lo & mask
+        out[1] ^= hi & mask
+        hi = (hi << 1) | (lo >> 63)
+        lo <<= 1
+    }
+    out
+}

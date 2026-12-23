@@ -1,0 +1,129 @@
+namespace example
+
+// Slots 0..30 are X0..X30, then SP, PC and NZCV. Count is in u64 elements.
+priv fn valid(slots: [u64]) -> bool {
+    slots.len() == 34 && slots[33] == (slots[33] & 0xf0000000)
+}
+
+priv fn unpack(slots: [u64]) -> arm64.Cpu {
+    let cpu = arm64.Cpu { extended: false, isa: 0, sp: slots[31], pc: slots[32], nzcv: slots[33].to_u32() }
+    for i in 0..31 { cpu.x[i] = slots[i] }
+    cpu
+}
+
+priv fn pack(mut slots: [u64], cpu: arm64.Cpu) {
+    for i in 0..31 { slots[i] = cpu.x[i] }
+    slots[31] = cpu.sp
+    slots[32] = cpu.pc
+    slots[33] = cpu.nzcv.to_u64()
+}
+
+@export("arm64_step")
+pub fn arm64_step(mut slots: [u64], word: u32) -> u32 {
+    if !valid(slots) { return 2 }
+    let cpu = unpack(slots)
+    if arm64.step(mut cpu, word) is .Unsupported { return 1 }
+    pack(mut slots, cpu)
+    0
+}
+
+@export("arm64_tick")
+pub fn arm64_tick(mut slots: [u64], mut data: [u8], perms: [u8], base: u64) -> u32 {
+    (arm64_run(mut slots, mut data, perms, base, 1) >> 32).to_u32()
+}
+
+/// High 32 bits are the exit status, low 32 bits the number retired.
+@export("arm64_run")
+pub fn arm64_run(mut slots: [u64], mut data: [u8], perms: [u8], base: u64, budget: u32) -> u64 {
+    if !valid(slots) { return 2 << 32 }
+    let cpu = unpack(slots)
+    let result = arm64.run(mut cpu, mut data, perms, base, budget.to_u64())
+    if result.retired != 0 { pack(mut slots, cpu) }
+    encode_run(result)
+}
+
+priv fn encode_run(result: arm64.Run) -> u64 {
+    let status: u64 = match result.stop {
+        .Syscall { .. } => 6,
+        .Breakpoint { .. } => 7,
+        .Budget => 0,
+        .Unsupported { .. } => 1,
+        .InvalidMap => 2,
+        .Faulted { fault } => match fault.kind {
+            .Alignment => 3,
+            .Bounds => 4,
+            .Permission => 5,
+        },
+    }
+    (status << 32) | result.retired
+}
+
+// See ABI.md. Gate the wider contract on separate exports so legacy hosts
+// never accidentally execute instructions with fabricated architectural state.
+priv fn valid_full(slots: [u64]) -> bool {
+    if slots.len() != 110 || !valid(slots[..34]) { return false }
+    if slots[98] > 0xffffffff || slots[99] > 0xffffffff || slots[101] > 1023 || slots[107] > 3 { return false }
+    match slots[102] {
+        0 | 1 | 2 | 4 | 8 | 16 => true,
+        _ => false,
+    }
+}
+
+priv fn unpack_full(slots: [u64]) -> arm64.Cpu {
+    let cpu = unpack(slots)
+    cpu.extended = true
+    cpu.events = true
+    cpu.strict = false
+    for i in 0..64 { cpu.v[i] = slots[34 + i] }
+    cpu.fpcr = slots[98].to_u32()
+    cpu.fpsr = slots[99].to_u32()
+    cpu.tpidr = slots[100]
+    cpu.isa = slots[101]
+    cpu.exclusive_size = slots[102]
+    cpu.exclusive_address = slots[103]
+    cpu.exclusive_low = slots[104]
+    cpu.exclusive_high = slots[105]
+    cpu.counter = slots[106]
+    cpu.instruction_tbi = (slots[107] & 1) != 0
+    cpu.ldapr = cpu.instruction_tbi
+    cpu.data_tbi = (slots[107] & 2) != 0
+    cpu
+}
+
+priv fn pack_full(mut slots: [u64], cpu: arm64.Cpu) {
+    pack(mut slots, cpu)
+    for i in 0..64 { slots[34 + i] = cpu.v[i] }
+    slots[98] = cpu.fpcr.to_u64()
+    slots[99] = cpu.fpsr.to_u64()
+    slots[100] = cpu.tpidr
+    slots[102] = cpu.exclusive_size
+    slots[103] = cpu.exclusive_address
+    slots[104] = cpu.exclusive_low
+    slots[105] = cpu.exclusive_high
+    slots[106] = cpu.counter
+}
+
+@export("arm64_step_full")
+pub fn arm64_step_full(mut slots: [u64], word: u32) -> u32 {
+    if !valid_full(slots) { return 2 }
+    let cpu = unpack_full(slots)
+    let outcome = arm64.step(mut cpu, word)
+    if outcome is .Unsupported { return 1 }
+    if outcome is .Breakpoint { return 7 }
+    pack_full(mut slots, cpu)
+    if outcome is .Syscall { 6 } else { 0 }
+}
+
+@export("arm64_tick_full")
+pub fn arm64_tick_full(mut slots: [u64], mut data: [u8], perms: [u8], base: u64) -> u32 {
+    (arm64_run_full(mut slots, mut data, perms, base, 1) >> 32).to_u32()
+}
+
+@export("arm64_run_full")
+pub fn arm64_run_full(mut slots: [u64], mut data: [u8], perms: [u8], base: u64, budget: u32) -> u64 {
+    if !valid_full(slots) { return 2 << 32 }
+    let cpu = unpack_full(slots)
+    let result = arm64.run(mut cpu, mut data, perms, base, budget.to_u64())
+    if result.retired != 0 { pack_full(mut slots, cpu) }
+    encode_run(result)
+}

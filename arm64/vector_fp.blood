@@ -1,0 +1,385 @@
+namespace arm64
+
+// Keep all source lanes live until the last result lane has been computed.
+// This includes the accumulator, indexed lane, and preserved half for FCVTN2.
+priv fn vf_put(mut result: [u64; 2], i: u64, bits: u64, value: u64) {
+    let pos = i * bits
+    result[pos / 64] |= (value & lane_mask(bits)) << (pos % 64)
+}
+
+@derive(Copy, Eq)
+priv enum VfBinary {
+    Add, Sub, Mul, Div, MulX, AbsDiff, Max, Min, MaxNum, MinNum,
+    Eq, Ge, Gt, AbsGe, AbsGt, RecipStep, RootStep, Acc, SubAcc,
+}
+
+priv fn vf_three(op: u32, scalar: bool) -> Option<VfBinary> {
+    // op = U : size[1] : opcode[4:0]
+    match op {
+        27 => return .Some(.MulX),
+        28 => return .Some(.Eq),
+        31 => return .Some(.RecipStep),
+        63 => return .Some(.RootStep),
+        92 => return .Some(.Ge),
+        93 => return .Some(.AbsGe),
+        122 => return .Some(.AbsDiff),
+        124 => return .Some(.Gt),
+        125 => return .Some(.AbsGt),
+        _ => (),
+    }
+    if scalar { return .None }
+    match op {
+        24 | 88 => .Some(.MaxNum),
+        25 => .Some(.Acc),
+        26 | 90 => .Some(.Add),
+        30 | 94 => .Some(.Max),
+        56 | 120 => .Some(.MinNum),
+        57 => .Some(.SubAcc),
+        58 => .Some(.Sub),
+        62 | 126 => .Some(.Min),
+        91 => .Some(.Mul),
+        95 => .Some(.Div),
+        _ => .None,
+    }
+}
+
+priv fn vf_binary(mut cpu: Cpu, op: VfBinary, wide: bool, a: u64, b: u64, acc: u64) -> u64 {
+    let sign = fp_fmt(wide).sign
+    let mag = sign - 1
+    match op {
+        .Add => fp_binary(mut cpu, wide, 2, a, b),
+        .Sub => fp_binary(mut cpu, wide, 3, a, b),
+        .Mul => fp_binary(mut cpu, wide, 0, a, b),
+        .Div => fp_binary(mut cpu, wide, 1, a, b),
+        .AbsDiff => fp_binary(mut cpu, wide, 3, a, b) & mag,
+        .Max => fp_binary(mut cpu, wide, 4, a, b),
+        .Min => fp_binary(mut cpu, wide, 5, a, b),
+        .MaxNum => fp_binary(mut cpu, wide, 6, a, b),
+        .MinNum => fp_binary(mut cpu, wide, 7, a, b),
+        .Acc => fp_fma(mut cpu, wide, acc, a, b),
+        .SubAcc => fp_fma(mut cpu, wide, acc, a ^ sign, b),
+        .MulX | .RecipStep | .RootStep => vf_special_product(mut cpu, op, wide, a, b),
+        .Eq | .Ge | .Gt | .AbsGe | .AbsGt => {
+            let norm = op == .AbsGe || op == .AbsGt
+            let x = if norm { a & mag } else { a }
+            let y = if norm { b & mag } else { b }
+            let flags = fp_compare(mut cpu, wide, x, y, op != .Eq)
+            let eq = flags == 0x60000000
+            let gt = flags == 0x20000000
+            let ok = match op {
+                .Eq => eq,
+                .Gt | .AbsGt => gt,
+                _ => gt || eq,
+            }
+            if ok { std.u64.MAX } else { 0 }
+        },
+    }
+}
+
+// Input denormals can become signed zero before the special Inf × 0 rule.
+priv fn vf_special_product(mut cpu: Cpu, op: VfBinary, wide: bool, a: u64, b: u64) -> u64 {
+    let f = fp_fmt(wide)
+    let x = fp_clean(mut cpu, f, a)
+    let y = fp_clean(mut cpu, f, b)
+    let mx = x & (f.sign - 1)
+    let my = y & (f.sign - 1)
+    let two = f.sign >> 1
+    if (mx == f.inf && my == 0) || (my == f.inf && mx == 0) {
+        if op == .MulX { return two | ((x ^ y) & f.sign) }
+        return if op == .RecipStep { two } else { two - f.quiet }
+    }
+    if op == .MulX { return fp_binary(mut cpu, wide, 0, x, y) }
+    if op == .RecipStep { return fp_fma(mut cpu, wide, two, x ^ f.sign, y) }
+    // Evaluate (3 - x*y)/2 at full precision before the final rounding.
+    fp_fma_scaled(mut cpu, wide, two + f.quiet, x ^ f.sign, y, -1)
+}
+
+@derive(Copy)
+priv enum VfUnary {
+    Abs, Neg, Sqrt, Reciprocal, InverseRoot, ReciprocalExponent,
+    Round { mode: u32, exact: bool },
+    ToInt { mode: u32 },
+    FromInt,
+    CompareZero { op: VfBinary, reverse: bool },
+}
+
+priv fn vf_misc(key: u32, scalar: bool, rounding: u32) -> Option<VfUnary> {
+    if !scalar {
+        match key {
+            47 => return .Some(.Abs),
+            111 => return .Some(.Neg),
+            127 => return .Some(.Sqrt),
+            24 => return .Some(.Round { mode: 0, exact: false }),
+            25 => return .Some(.Round { mode: 2, exact: false }),
+            56 => return .Some(.Round { mode: 1, exact: false }),
+            57 => return .Some(.Round { mode: 3, exact: false }),
+            88 => return .Some(.Round { mode: 4, exact: false }),
+            89 => return .Some(.Round { mode: rounding, exact: true }),
+            121 => return .Some(.Round { mode: rounding, exact: false }),
+            _ => (),
+        }
+    }
+    match key {
+        26 | 90 => .Some(.ToInt { mode: 0 }),
+        27 | 91 => .Some(.ToInt { mode: 2 }),
+        28 | 92 => .Some(.ToInt { mode: 4 }),
+        29 | 93 => .Some(.FromInt),
+        58 | 122 => .Some(.ToInt { mode: 1 }),
+        59 | 123 => .Some(.ToInt { mode: 3 }),
+        61 => .Some(.Reciprocal),
+        63 if scalar => .Some(.ReciprocalExponent),
+        125 => .Some(.InverseRoot),
+        44 => .Some(.CompareZero { op: .Gt, reverse: false }),
+        45 => .Some(.CompareZero { op: .Eq, reverse: false }),
+        46 => .Some(.CompareZero { op: .Gt, reverse: true }),
+        108 => .Some(.CompareZero { op: .Ge, reverse: false }),
+        109 => .Some(.CompareZero { op: .Ge, reverse: true }),
+        _ => .None,
+    }
+}
+
+priv fn vf_unary(mut cpu: Cpu, op: VfUnary, bits: u64, a: u64, unsigned: bool, scale: u64) -> u64 {
+    let wide = bits == 64
+    let sign: u64 = 1 << (bits - 1)
+    match op {
+        .Abs => a & (sign - 1),
+        .Neg => a ^ sign,
+        .Sqrt => fp_sqrt(mut cpu, wide, a),
+        .Round { mode, exact } => fp_round(mut cpu, wide, a, mode, exact),
+        .ToInt { mode } => fp_to_int(mut cpu, wide, a, bits, scale, unsigned, mode),
+        .FromInt => fp_from_int(mut cpu, wide, a, bits, scale, unsigned),
+        .CompareZero { op: cmp, reverse } => if reverse {
+            vf_binary(mut cpu, cmp, wide, 0, a, 0)
+        } else {
+            vf_binary(mut cpu, cmp, wide, a, 0, 0)
+        },
+        .Reciprocal => vf_estimate(mut cpu, wide, a, false, false),
+        .InverseRoot => vf_estimate(mut cpu, wide, a, true, false),
+        .ReciprocalExponent => vf_estimate(mut cpu, wide, a, false, true),
+    }
+}
+
+// ARMv8.0 estimates use midpoint samples and an eight-bit significand table.
+// Find the rounded inverse square root by testing the half-integer boundaries
+// against the squared reciprocal. No host FP or platform table is involved.
+priv fn vf_invroot(index: u64) -> u64 {
+    let denominator = if index < 256 { index * 2 + 1 } else { (index | 1) * 2 }
+    let lo: u64 = 256
+    let hi: u64 = 512
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        let threshold = 2 * mid - 1
+        if denominator * threshold * threshold < 0x10000000 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn vf_estimate(mut cpu: Cpu, wide: bool, a: u64, root: bool, exponent_only: bool) -> u64 {
+    let f = fp_fmt(wide)
+    let fraction = f.frac
+    let bias = f.bias.to_i64()
+    let unit: u64 = 1 << fraction
+    let inf = f.inf
+    let x = fp_clean(mut cpu, f, a)
+    let polarity = x & f.sign
+    let mag = x & (f.sign - 1)
+    if mag > inf { return fp_propagate(mut cpu, f, x, 0, 0) }
+    let exponent = (mag >> fraction).to_i64()
+    if exponent_only {
+        let e = if exponent == 0 { 1 } else { exponent }
+        return polarity | (inf - (e.to_u64() << fraction))
+    }
+    if mag == 0 {
+        cpu.fpsr |= 2
+        return polarity | inf
+    }
+    if root && polarity != 0 {
+        return fp_invalid(mut cpu, f)
+    }
+    if mag == inf { return polarity }
+    if !root && mag < (unit >> 2) {
+        cpu.fpsr |= 20
+        let rm = fp_mode(cpu)
+        let infinity = rm == 0 || (rm == 1 && polarity == 0) || (rm == 2 && polarity != 0)
+        return polarity | (if infinity { inf } else { inf - 1 })
+    }
+    let significand = mag & (unit - 1)
+    if exponent == 0 {
+        exponent = 1
+        while significand < unit {
+            significand <<= 1
+            exponent -= 1
+        }
+        significand -= unit
+    }
+    let index = 256 | (significand >> (fraction - 8))
+    if root {
+        if (exponent & 1) != 0 { index >>= 1 }
+        let e = (3 * bias - 1 - exponent) / 2
+        return (e.to_u64() << fraction) | ((vf_invroot(index) - 256) << (fraction - 8))
+    }
+    let e = 2 * bias - 1 - exponent
+    if e <= 0 && (cpu.fpcr & 0x01000000) != 0 {
+        cpu.fpsr |= 8
+        return polarity
+    }
+    let estimate = (262144 + index) / (2 * index + 1)
+    let normalized = estimate << (fraction - 8)
+    if e <= 0 { return polarity | (normalized >> (1 - e).to_u64()) }
+    polarity | (((e - 1).to_u64() << fraction) + normalized)
+}
+
+// Round-to-odd is truncation followed by jamming the discarded bits into
+// the result LSB. Isolate this conversion's inexact bit from sticky FPSR.
+priv fn vf_odd(mut cpu: Cpu, value: u64) -> u64 {
+    let old_control = cpu.fpcr
+    let old_flags = cpu.fpsr
+    cpu.fpcr |= 3 << 22
+    cpu.fpsr = 0
+    let result = fp_convert(mut cpu, 1, 0, value)
+    if (cpu.fpsr & 16) != 0 { result |= 1 }
+    cpu.fpcr = old_control
+    cpu.fpsr |= old_flags
+    result
+}
+
+priv fn vf_convert_lanes(mut cpu: Cpu, word: u32, scalar: bool, q: bool, wide: bool, unsigned: bool) -> [u64; 2] {
+    let longer = (word & 0x1000) != 0
+    let n = ((word >> 5) & 31).to_u64()
+    let d = (word & 31).to_u64()
+    let small: u64 = if wide { 32 } else { 16 }
+    let narrow_type: u32 = if wide { 0 } else { 3 }
+    let wide_type: u32 = if wide { 1 } else { 0 }
+    let count = if scalar { 1 } else { 64 / small }
+    let start = if q && !scalar { count } else { 0 }
+    let result: [u64; 2] = [0; 2]
+    if !longer && start != 0 { result[0] = cpu.v[2 * d] }
+    for i in 0..count {
+        if longer {
+            let input = lane(cpu, n, small, start + i)
+            let value = fp_convert(mut cpu, narrow_type, wide_type, input)
+            vf_put(mut result, i, 2 * small, value)
+        } else {
+            let input = lane(cpu, n, 2 * small, i)
+            let value = if unsigned { vf_odd(mut cpu, input) } else { fp_convert(mut cpu, wide_type, narrow_type, input) }
+            vf_put(mut result, start + i, small, value)
+        }
+    }
+    result
+}
+
+priv fn vector_fp(mut cpu: Cpu, word: u32) -> Outcome {
+    let q = (word & 0x40000000) != 0
+    let scalar = (word & 0x10000000) != 0
+    let unsigned = (word & 0x20000000) != 0
+    let wide = (word & 0x00400000) != 0
+    let alt = (word & 0x00800000) != 0
+    if scalar && !q { return .Unsupported }
+    let bits: u64 = if wide { 64 } else { 32 }
+    let count: u64 = if scalar { 1 } else if q { 128 / bits } else { 64 / bits }
+    let n = ((word >> 5) & 31).to_u64()
+    let m = ((word >> 16) & 31).to_u64()
+    let d = (word & 31).to_u64()
+    let selector = ((word >> 23) & 1) * 32 + ((word >> 29) & 1) * 64
+    let result: [u64; 2] = [0; 2]
+    let misc = (word & 0x8f3e0c00) == 0x0e200800
+    let opcode = (word >> 12) & 31
+    if misc && !alt && (opcode == 22 || opcode == 23) {
+        if opcode == 23 && (scalar || unsigned) { return .Unsupported }
+        if unsigned && !wide { return .Unsupported }
+        if scalar && !unsigned { return .Unsupported }
+        result = vf_convert_lanes(mut cpu, word, scalar, q, wide, unsigned)
+    } else if wide && !q {
+        return .Unsupported
+    } else if misc || (word & 0x8f800400) == 0x0f000400 {
+        let scale: u64 = 0
+        let unary: Option<VfUnary> = .None
+        if misc {
+            unary = vf_misc(selector + opcode, scalar, fp_mode(cpu))
+        } else {
+            // Fixed-point conversion, high set bit of immh selects width.
+            let encoded = ((word >> 16) & 127).to_u64()
+            if encoded < 32 { return .Unsupported }
+            scale = 2 * bits - encoded
+            match (word >> 11) & 31 {
+                28 => unary = .Some(.FromInt),
+                31 => unary = .Some(.ToInt { mode: 3 }),
+                _ => return .Unsupported,
+            }
+        }
+        let .Some(op) = unary else { return .Unsupported }
+        for i in 0..count {
+            let input = lane(cpu, n, bits, i)
+            let value = vf_unary(mut cpu, op, bits, input, unsigned, scale)
+            vf_put(mut result, i, bits, value)
+        }
+    } else if (word & 0x8f3e0c00) == 0x0e300800 {
+        // Reduce two adjacent pairs before combining them. The order matters
+        // for NaN propagation and min/max-number operations.
+        if !unsigned || !q || (!scalar && wide) { return .Unsupported }
+        let op: VfBinary = match opcode {
+            12 => if alt { .MinNum } else { .MaxNum },
+            13 if scalar && !alt => .Add,
+            15 => if alt { .Min } else { .Max },
+            _ => return .Unsupported,
+        }
+        let a = lane(cpu, n, bits, 0)
+        let b = lane(cpu, n, bits, 1)
+        let reduced = vf_binary(mut cpu, op, wide, a, b, 0)
+        if !scalar {
+            let c = lane(cpu, n, bits, 2)
+            let e = lane(cpu, n, bits, 3)
+            let hi = vf_binary(mut cpu, op, false, c, e, 0)
+            reduced = vf_binary(mut cpu, op, false, reduced, hi, 0)
+        }
+        result[0] = reduced
+    } else {
+        let pair = false
+        let index: Option<u64> = .None
+        let binary: Option<VfBinary> = .None
+        if (word & 0x8f200400) == 0x0e200400 {
+            let code = (word >> 11) & 31
+            if code < 24 { return .Unsupported }
+            binary = vf_three(selector + code, scalar)
+            pair = unsigned && (code == 24 || code == 30 || (code == 26 && !alt))
+        } else if (word & 0x8f800400) == 0x0f800000 {
+            let h = ((word >> 11) & 1).to_u64()
+            let l = ((word >> 21) & 1).to_u64()
+            if wide && l != 0 { return .Unsupported }
+            index = .Some(if wide { h } else { h * 2 + l })
+            binary = match opcode & 15 {
+                1 if !unsigned => .Some(.Acc),
+                5 if !unsigned => .Some(.SubAcc),
+                9 => if unsigned { .Some(.MulX) } else { .Some(.Mul) },
+                _ => .None,
+            }
+        } else {
+            return .Unsupported
+        }
+        let .Some(op) = binary else { return .Unsupported }
+        for i in 0..count {
+            let first = n
+            let second = m
+            let j = i
+            let k = index.unwrap_or(i)
+            if pair {
+                first = if i < count / 2 { n } else { m }
+                second = first
+                j = (2 * i) % count
+                k = j + 1
+            }
+            let a = lane(cpu, first, bits, j)
+            let b = lane(cpu, second, bits, k)
+            let acc = lane(cpu, d, bits, i)
+            vf_put(mut result, i, bits, vf_binary(mut cpu, op, wide, a, b, acc))
+        }
+    }
+    cpu.v[2 * d] = result[0]
+    cpu.v[2 * d + 1] = result[1]
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}

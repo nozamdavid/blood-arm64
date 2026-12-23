@@ -1,0 +1,93 @@
+namespace arm64
+
+// ID_AA64ISAR0_EL1 mirrors enabled features. SHA512 depends on SHA256.
+// PMULL has no independent field when AES is disabled.
+priv fn isar0(isa: u64) -> u64 {
+    let v: u64 = 0
+    if (isa & 1) != 0 { v |= if (isa & 2) != 0 { 0x20 } else { 0x10 } }
+    if (isa & 4) != 0 { v |= 0x100 }
+    if (isa & 8) != 0 { v |= if (isa & 64) != 0 { 0x2000 } else { 0x1000 } }
+    if (isa & 16) != 0 { v |= 0x10000 }
+    if (isa & 32) != 0 { v |= 0x200000 }
+    if (isa & 128) != 0 { v |= 1 << 32 }
+    if (isa & 512) != 0 { v |= 1 << 44 }
+    v
+}
+
+priv fn sys_read(cpu: Cpu, op: u32) -> Option<u64> {
+    // Match kwemu's EL0 ID dispatch (CRm >= 2). Its decoder includes
+    // CRm 8..15 and returns zero there, beyond its documented 2..7 range.
+    if op >= 0xd5380200 && op < 0xd5381000 {
+        return .Some(match op {
+            0xd5380400 => 0x11,
+            0xd5380500 => 6,
+            0xd5380600 => isar0(cpu.isa),
+            0xd5380620 => if (cpu.isa & 256) != 0 { 0x1000 } else { 0 },
+            0xd5380700 => 0x111ff000000,
+            _ => 0,
+        })
+    }
+    match op {
+        0xd53bd040 => .Some(cpu.tpidr),
+        0xd53bd060 | 0xd53800c0 => .Some(0), // TPIDRRO, REVIDR
+        0xd53b4200 => .Some(cpu.nzcv.to_u64()),
+        0xd53b4400 => .Some(cpu.fpcr.to_u64()),
+        0xd53b4420 => .Some(cpu.fpsr.to_u64()),
+        0xd53b00e0 => .Some(4), // 64-byte DC ZVA
+        0xd53b0020 => .Some(0x8444c004),
+        0xd53be000 => .Some(1000000000),
+        0xd53be040 => if cpu.events { .Some(cpu.counter) } else { .None },
+        0xd5380000 => .Some(0xf0000),
+        0xd53800a0 => .Some(0x80000000),
+        _ => .None,
+    }
+}
+
+priv fn system(mut cpu: Cpu, word: u32) -> Outcome {
+    // A hybrid host must retain its own barriers, feature IDs and TLS state.
+    if !cpu.extended { return .Unsupported }
+    let rt = (word & 31).to_u64()
+    let op = word & 0xffffffe0
+    if (word & 0xfffff01f) == 0xd503201f {
+        // EL0 hints, including WFE and WFI, may complete immediately.
+    } else if (word & 0xfffff01f) == 0xd503301f {
+        match (word >> 5) & 7 {
+            2 => cpu.clear_exclusive(),
+            4 | 5 | 6 => (), // DSB, DMB, ISB in a single-threaded interpreter
+            _ => return .Unsupported,
+        }
+    } else if (word & 0x00200000) != 0 {
+        let .Some(value) = sys_read(cpu, op) else { return .Unsupported }
+        if rt != 31 { cpu.x[rt] = value }
+    } else {
+        let value = read_zr(cpu, rt)
+        match op {
+            0xd51bd040 => cpu.tpidr = value,
+            0xd51b4200 => cpu.nzcv = value.to_u32() & 0xf0000000,
+            0xd51b4400 => cpu.fpcr = value.to_u32() & 0x07c00000,
+            0xd51b4420 => cpu.fpsr = value.to_u32() & 0x0800009f,
+            0xd50b7520 => (), // IC IVAU, no decoded cache in the interpreter
+            _ => return .Unsupported,
+        }
+    }
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}
+
+priv fn cache_op(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32) -> Tick {
+    let va = untag(read_zr(cpu, (word & 31).to_u64()), cpu.data_tbi)
+    match (word >> 8) & 15 {
+        4 => {
+            let start = va & 0xffffffffffffffc0
+            if validate(perms, base, start, 64, .Store) is .Some(fault) { return .Faulted { fault } }
+            for i in 0..64 { data[start - base + i] = 0 }
+        },
+        5 => (),
+        10 | 11 | 14 => {
+            if validate(perms, base, va, 1, .Load) is .Some(fault) { return .Faulted { fault } }
+        },
+        _ => return .Unsupported { word },
+    }
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}

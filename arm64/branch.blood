@@ -1,0 +1,63 @@
+namespace arm64
+
+priv fn condition(nzcv: u32, code: u32) -> bool {
+    let n = (nzcv & 0x80000000) != 0
+    let z = (nzcv & 0x40000000) != 0
+    let c = (nzcv & 0x20000000) != 0
+    let v = (nzcv & 0x10000000) != 0
+    if code >= 14 { return true } // AL and NV both hold for B.cond
+    let positive = match code >> 1 {
+        0 => z,
+        1 => c,
+        2 => n,
+        3 => v,
+        4 => c && !z,
+        5 => n == v,
+        _ => n == v && !z,
+    }
+    positive != ((code & 1) != 0)
+}
+
+// Offsets are signed counts of instructions relative to the branch itself.
+priv fn relative(pc: u64, field: u32, width: u32) -> u64 {
+    let shift = 32 - width
+    let displacement = (field << shift).to_i32() >> shift.to_i32()
+    pc.wrapping_add((displacement.to_i64() * 4).to_u64())
+}
+
+priv fn branch(mut cpu: Cpu, word: u32) -> Outcome {
+    let next = cpu.pc.wrapping_add(4)
+    let target = next
+    let link = false
+    if (word & 0x7c000000) == 0x14000000 {
+        target = relative(cpu.pc, word, 26)
+        link = (word >> 31) != 0
+    } else if (word & 0xff000010) == 0x54000000 {
+        if condition(cpu.nzcv, word & 15) {
+            target = relative(cpu.pc, word >> 5, 19)
+        }
+    } else if (word & 0x7e000000) == 0x34000000 {
+        let value = read_zr(cpu, (word & 31).to_u64())
+        if (word >> 31) == 0 { value &= 0xffffffff }
+        if (value != 0) == ((word & 0x01000000) != 0) {
+            target = relative(cpu.pc, word >> 5, 19)
+        }
+    } else if (word & 0x7e000000) == 0x36000000 {
+        let bit = ((word >> 26) & 32) | ((word >> 19) & 31)
+        let value = read_zr(cpu, (word & 31).to_u64())
+        if ((value >> bit) & 1) == ((word >> 24) & 1) {
+            target = relative(cpu.pc, word >> 5, 14)
+        }
+    } else {
+        let op = word & 0xfffffc1f
+        if op != 0xd61f0000 && op != 0xd63f0000 && op != 0xd65f0000 {
+            return .Unsupported
+        }
+        target = untag(read_zr(cpu, ((word >> 5) & 31).to_u64()), cpu.instruction_tbi)
+        link = op == 0xd63f0000
+    }
+    // BLR X30 uses the previous link register for the target.
+    if link { cpu.x[30] = next }
+    cpu.pc = target
+    .Advanced
+}

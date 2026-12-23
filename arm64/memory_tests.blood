@@ -1,0 +1,73 @@
+namespace arm64.tests
+
+test "fetch checks execute permission on each byte, even with no read access" {
+    let code: [u8; 4] = [0x00, 0x04, 0x00, 0x91] // add x0, x0, #1
+    let original = code
+    for bits in 0..16 {
+        let perms: [u8; 4] = [0; 4]
+        for i in 0..4 {
+            perms[i] = if (bits & (1 << i)) != 0 { arm64.EXECUTE } else { arm64.READ }
+        }
+        let cpu = arm64.Cpu { pc: 0xfffffffffffffffc }
+        let before = cpu.clone()
+        let outcome = arm64.tick(mut cpu, mut code, perms, 0xfffffffffffffffc)
+        if bits == 15 {
+            assert outcome == .Advanced
+            assert cpu.pc == 0
+            assert cpu.x[0] == 1
+        } else {
+            assert outcome == arm64.Tick.Faulted { fault: arm64.Fault {
+                kind: .Permission, access: .Fetch, address: before.pc, width: 4,
+            } }
+            assert cpu == before
+        }
+        assert code == original
+    }
+}
+
+test "mapping overflow, short fetch, unaligned PC and unknown word preserve state" {
+    let cpu = arm64.Cpu { pc: 4 }
+    let bytes: [u8; 4] = [1, 0, 0, 0xd4]
+    let perms: [u8; 4] = [4; 4]
+    let before = cpu.clone()
+    assert arm64.tick(mut cpu, mut bytes, perms, std.u64.MAX) == .InvalidMap
+    assert arm64.tick(mut cpu, mut bytes, perms, 2) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Bounds, access: .Fetch, address: 4, width: 4,
+    } }
+    assert arm64.tick(mut cpu, mut bytes, perms, 4) == arm64.Tick.Unsupported { word: 0xd4000001 }
+    assert cpu == before
+    cpu.pc = 5
+    assert arm64.tick(mut cpu, mut bytes, perms, 4) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Alignment, access: .Fetch, address: 5, width: 4,
+    } }
+    assert cpu.pc == 5
+}
+
+test "scaled offsets use SP and zero register, including denied loads to XZR" {
+    let cpu = arm64.Cpu { pc: 0, sp: 0 }
+    // str xzr, [sp, #8]; ldr xzr, [sp, #8]
+    let data: [u8; 16] = [0xff, 7, 0, 0xf9, 0xff, 7, 0x40, 0xf9, 1, 2, 3, 4, 5, 6, 7, 8]
+    let perms: [u8; 16] = [6; 16]
+    assert arm64.tick(mut cpu, mut data, perms, 0) == .Advanced
+    for i in 8..16 { assert data[i] == 0 }
+    assert arm64.tick(mut cpu, mut data, perms, 0) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Permission, access: .Load, address: 8, width: 8,
+    } }
+    assert cpu.pc == 4
+    for i in 8..16 { perms[i] = 1 }
+    assert arm64.tick(mut cpu, mut data, perms, 0) == .Advanced
+    assert cpu == arm64.Cpu { pc: 8 }
+}
+
+test "the end of an access cannot escape a non-power-of-two mapping" {
+    let m = arm64.Machine {
+        data: [1, 0, 0, 0xf9, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7],
+        perms: [4, 4, 4, 4, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2],
+    }
+    m.cpu.x[0] = 8
+    let before = m.snapshot()
+    assert m.tick() == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Bounds, access: .Store, address: 8, width: 8,
+    } }
+    assert m == before.restore()
+}

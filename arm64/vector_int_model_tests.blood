@@ -1,0 +1,113 @@
+namespace arm64.vi_tests
+
+// The fixture puts all byte values in V0 in 16 groups. V1 repeats one byte
+// across every lane. Rd aliases the first source (or accumulator).
+priv const FORMS: [u32; 14] = [
+    0x4e210c00, 0x6e210c00, // SQADD, UQADD
+    0x4e212c00, 0x6e212c00, // SQSUB, UQSUB
+    0x4e203820, 0x6e203820, // SUQADD, USQADD
+    0x4e214400, 0x6e214400, // SSHL, USHL
+    0x4e214c00, 0x6e214c00, // SQSHL, UQSHL
+    0x4e215400, 0x6e215400, // SRSHL, URSHL
+    0x4e215c00, 0x6e215c00, // SQRSHL, UQRSHL
+]
+
+priv fn byte_value(x: i64, unsigned: bool) -> i64 {
+    if !unsigned && x >= 128 { x - 256 } else { x }
+}
+
+priv fn expected_byte(form: u64, x: i64, y: i64, mut qc: bool) -> u64 {
+    let unsigned = form % 2 == 1
+    let a = byte_value(x, unsigned)
+    let value = a
+    if form < 6 {
+        let b = byte_value(y, if form >= 4 { !unsigned } else { unsigned })
+        value = if form == 2 || form == 3 { a - b } else { a + b }
+    } else {
+        // Beyond nine shifts the byte result and saturation are constant.
+        // Clipping here allows the exact intermediate to fit a signed i64.
+        let shift = byte_value(y, false)
+        if shift > 9 { shift = 9 }
+        if shift < -9 { shift = -9 }
+        if shift < 0 {
+            if form >= 10 { value += 1 << (-shift - 1) }
+            value >>= -shift
+        } else {
+            value *= 1 << shift
+        }
+    }
+    if form < 6 || form == 8 || form == 9 || form >= 12 {
+        let lo: i64 = if unsigned { 0 } else { -128 }
+        let hi: i64 = if unsigned { 255 } else { 127 }
+        if value < lo || value > hi {
+            qc = true
+            value = if value < lo { lo } else { hi }
+        }
+    }
+    value.to_u64() & 255
+}
+
+priv fn agrees(input: u64) -> bool {
+    let form = input / 4096
+    let first = ((input / 256) % 16) * 16
+    let y = input % 256
+    let cpu = arm64.Cpu { pc: 0x1000, nzcv: 0xb0000000, fpsr: 1 }
+    let qc = false
+    let answer: [u64; 2] = [0; 2]
+    for i in 0..16 {
+        let x = first + i
+        let shift = 8 * (i % 8)
+        cpu.v[i / 8] |= x << shift
+        cpu.v[2 + i / 8] |= y << shift
+        let byte = expected_byte(form, x.to_i64(), y.to_i64(), mut qc)
+        answer[i / 8] |= byte << shift
+    }
+    let expected = cpu.clone()
+    expected.v[0] = answer[0]
+    expected.v[1] = answer[1]
+    expected.pc = 0x1004
+    if qc { expected.fpsr |= 0x08000000 }
+    arm64.step(mut cpu, FORMS[form]) == .Advanced && cpu == expected
+}
+
+// Keep just the input index and agreement bit after the full CPU comparison.
+@derive(Copy, Eq, Hash)
+priv struct Observation { priv input: u64, priv ok: bool }
+
+@derive(Copy)
+priv struct ByteLanes {}
+
+impl verify.Named<u64> for ByteLanes {
+    fn action_name(_m: Self, i: u64) -> str { "byte case $i" }
+}
+
+impl verify.Model<Observation, u64> for ByteLanes {
+    fn init(_m: Self, mut out: Vec<Observation>) {
+        out.push(Observation { input: 57344, ok: true })
+    }
+    fn actions(_m: Self, s: Observation, mut out: Vec<u64>) {
+        if s.input == 57344 {
+            for i in 0..57344 { out.push(i) }
+        }
+    }
+    fn step(_m: Self, _s: Observation, i: u64) -> Option<Observation> {
+        .Some(Observation { input: i, ok: agrees(i) })
+    }
+    fn check(_m: Self, s: Observation, mut broken: Vec<verify.FailureId>) {
+        if !s.ok {
+            broken.push(verify.FailureId.invariant("byte arithmetic", .Custom("input ${s.input}")))
+        }
+    }
+}
+
+test "all byte pairs in saturating addition, subtraction and variable shifts" {
+    let result = verify.spec<ByteLanes, Observation, u64>(ByteLanes {}).try_explore(.{ name: "byte lanes" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert edges == 57344
+        assert states == 57345
+        assert depth == 1
+    } else {
+        assert false
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "example"
+    entry: "example.main"
+    deps: [Dep { name: "arm64" }]
+    caps: [.Stdio]
+    ffi: Ffi { symbols: ["arm64_step", "arm64_tick", "arm64_run", "arm64_step_full", "arm64_tick_full", "arm64_run_full"] }
+}

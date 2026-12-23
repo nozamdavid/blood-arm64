@@ -1,0 +1,10 @@
+namespace sv48
+
+// Only the fourth level can be a leaf. A and D are kernel-managed.
+pub fn allowed(pte: u64, level: u64, access: u32) -> bool {
+    if level > 3 || access > 2 { return false }
+    if level < 3 { return (pte & 15) == 1 }
+    let required: [u64; 3] = [0x53, 0xd7, 0x59] // V, U, A plus R / RWD / X
+    let mask = required[access.to_u64()]
+    (pte & mask) == mask && (pte & 6) != 4
+}

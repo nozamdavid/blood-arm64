@@ -1,0 +1,106 @@
+namespace arm64
+
+// 16- and 32-bit lanes. Divide the product by 2^(bits-1) instead of
+// doubling it first, so even min * min fits into a signed 64-bit temporary.
+priv fn vi_dmulh(a: u64, b: u64, bits: u64, round: bool, mut qc: bool) -> u64 {
+    let product = signed_lane(a, bits) * signed_lane(b, bits)
+    if round { product += 1 << (bits - 2).to_i64() }
+    let result = product >> (bits - 1).to_i64()
+    let maximum: i64 = (1 << (bits - 1).to_i64()) - 1
+    if result > maximum {
+        qc = true
+        return maximum.to_u64()
+    }
+    result.to_u64() & lane_mask(bits)
+}
+
+// Bias signed destinations by their sign bit so all ranges become [0,mask].
+// Magnitude checks before the arithmetic handle full 64-bit operands, even
+// the mixed-signedness SUQADD and USQADD instructions.
+priv fn vi_sat_add(a: u64, b: u64, bits: u64, signed_a: bool, signed_b: bool, sub: bool, mut qc: bool) -> u64 {
+    let mask = lane_mask(bits)
+    let sign: u64 = 1 << (bits - 1)
+    let bias: u64 = if signed_a { sign } else { 0 }
+    let x = a ^ bias
+    let minus = signed_b && (b & sign) != 0
+    let mag = if minus { (mask - b) + 1 } else { b }
+    if minus != sub {
+        if mag <= x { return (x - mag) ^ bias }
+        qc = true
+        return bias
+    }
+    if mag <= mask - x { return (x + mag) ^ bias }
+    qc = true
+    mask ^ bias
+}
+
+priv fn vi_register_shift(a: u64, count: u64, bits: u64, unsigned: bool, op: u32, mut qc: bool) -> u64 {
+    let shift = count.to_i8().to_i64()
+    let mask = lane_mask(bits)
+    let sign: u64 = 1 << (bits - 1)
+    let negative = !unsigned && (a & sign) != 0
+    if shift < 0 {
+        let amount = (-shift).to_u64()
+        let round = (op & 2) != 0
+        if amount > bits { return if negative && !round { mask } else { 0 } }
+        if amount == bits {
+            if round { return if unsigned { a >> (bits - 1) } else { 0 } }
+            return if negative { mask } else { 0 }
+        }
+        let down = if unsigned { a >> amount } else { (signed_lane(a, bits) >> (-shift)).to_u64() }
+        // The discarded top bit carries the rounding increment.
+        if round { return down.wrapping_add((a >> (amount - 1)) & 1) }
+        return down
+    }
+    if a == 0 || shift == 0 { return a }
+    let amount = shift.to_u64()
+    if (op & 1) == 0 { return if amount >= bits { 0 } else { a << amount } }
+    let limit = if unsigned { mask } else if negative { sign } else { sign - 1 }
+    let mag = if negative { (mask - a) + 1 } else { a }
+    if amount < bits && mag <= (limit >> amount) { return a << amount }
+    qc = true
+    limit
+}
+
+priv fn vi_extend(a: u64, bits: u64, unsigned: bool) -> i64 {
+    if unsigned { a.to_i64() } else { signed_lane(a, bits) }
+}
+
+priv fn vi_binary(op: u32, u: bool, bits: u64, a: u64, b: u64, d: u64, mut qc: bool) -> u64 {
+    let mask = lane_mask(bits)
+    let greater = if u { a > b } else { signed_lane(a, bits) > signed_lane(b, bits) }
+    match op {
+        0 | 2 | 4 => {
+            // Halving forms have no 64-bit variant, so the exact sum fits.
+            let x = vi_extend(a, bits, u)
+            let y = vi_extend(b, bits, u)
+            let sum = if op == 4 { x - y } else { x + y }
+            if op == 2 { sum += 1 }
+            (sum >> 1).to_u64()
+        },
+        1 | 5 => vi_sat_add(a, b, bits, !u, !u, op == 5, mut qc),
+        6 | 7 => if greater || (op == 7 && a == b) { mask } else { 0 },
+        8 | 9 | 10 | 11 => vi_register_shift(a, b, bits, u, op, mut qc),
+        12 | 20 => if greater { a } else { b },
+        13 | 21 => if greater { b } else { a },
+        14 | 15 => {
+            let diff = if greater { a.wrapping_sub(b) } else { b.wrapping_sub(a) }
+            if op == 15 { d.wrapping_add(diff) } else { diff }
+        },
+        16 | 23 => if u { a.wrapping_sub(b) } else { a.wrapping_add(b) },
+        17 => {
+            let yes = if u { a == b } else { (a & b) != 0 }
+            if yes { mask } else { 0 }
+        },
+        18 => if u { d.wrapping_sub(a * b) } else { d.wrapping_add(a * b) },
+        19 => {
+            if !u { return a * b }
+            let product: u64 = 0
+            for i in 0..8 {
+                if ((b >> i) & 1) != 0 { product ^= a << i }
+            }
+            product
+        },
+        _ => vi_dmulh(a, b, bits, u, mut qc),
+    }
+}

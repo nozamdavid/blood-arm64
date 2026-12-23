@@ -1,0 +1,107 @@
+namespace arm64.tests
+
+// A one-instruction model. Every source has a distinct value in both widths.
+// The low half is large enough that even the largest shifted immediate cannot
+// borrow, overflow, produce zero or change sign. This isolates operand routing.
+priv const BASE: u64 = 0x1234567810000000
+
+@derive(Copy, Eq, Hash)
+priv struct Op {
+    priv wide: bool,
+    priv sub: bool,
+    priv flags: bool,
+    priv shifted: bool,
+    priv imm: u32,
+    priv rn: u32,
+    priv rd: u32,
+}
+
+priv fn encode(op: Op) -> u32 {
+    let word: u32 = 0x11000000 | (op.imm << 10) | (op.rn << 5) | op.rd
+    if op.wide { word |= 0x80000000 }
+    if op.sub { word |= 0x40000000 }
+    if op.flags { word |= 0x20000000 }
+    if op.shifted { word |= 0x00400000 }
+    word
+}
+
+@derive(Eq, Hash)
+priv struct State {
+    priv cpu: arm64.Cpu,
+    priv last: Option<Op> = .None,
+    priv outcome: arm64.Outcome = .Unsupported,
+}
+
+priv fn initial() -> arm64.Cpu {
+    let cpu = arm64.Cpu { pc: 0x1000, sp: BASE + 31, nzcv: 0x90000000 }
+    for i in 0..31 { cpu.x[i] = BASE + i }
+    cpu
+}
+
+@derive(Copy)
+priv struct Routing {}
+
+impl verify.Named<Op> for Routing {
+    fn action_name(_m: Self, op: Op) -> str { "word ${encode(op)}" }
+}
+
+impl verify.Model<State, Op> for Routing {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State { cpu: initial() }) }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Op>) {
+        if s.last is .Some(_) { return }
+        let immediates: [u32; 2] = [1, 4095]
+        for imm in immediates {
+            for mode in 0..16 {
+                for rn in 0..32 {
+                    for rd in 0..32 {
+                        out.push(Op {
+                            wide: (mode & 8) != 0, sub: (mode & 4) != 0,
+                            flags: (mode & 2) != 0, shifted: (mode & 1) != 0,
+                            imm, rn: rn.to_u32(), rd: rd.to_u32(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, s: State, op: Op) -> Option<State> {
+        let cpu = s.cpu.clone()
+        let outcome = arm64.step(mut cpu, encode(op))
+        .Some(State { cpu: move cpu, last: .Some(op), outcome })
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let .Some(op) = s.last else { return }
+        let expected = initial()
+        expected.pc = 0x1004
+        if op.flags { expected.nzcv = if op.sub { 0x20000000 } else { 0 } }
+
+        let source = BASE + op.rn.to_u64()
+        let delta = op.imm.to_u64() * (if op.shifted { 4096 } else { 1 })
+        let value = if op.sub { source - delta } else { source + delta }
+        if !op.wide { value %= 0x100000000 }
+        if op.rd < 31 {
+            expected.x[op.rd.to_u64()] = value
+        } else if !op.flags {
+            expected.sp = value
+        }
+        if s.outcome != .Advanced || s.cpu != expected {
+            broken.push(verify.FailureId.invariant("routing", .Custom("unexpected state or outcome for word ${encode(op)}")))
+        }
+    }
+}
+
+test "all ADD/SUB immediate operand routes from the tagged state" {
+    let spec = verify.spec<Routing, State, Op>(Routing {})
+    let result = spec.try_explore(.{ name: "routing" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert edges == 32768
+        assert states == 32769
+        assert depth == 1
+    } else {
+        assert false
+    }
+}

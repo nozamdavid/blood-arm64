@@ -1,0 +1,67 @@
+namespace arm64
+
+/// User-mode A64 state. Vector registers use consecutive low and high u64 lanes. NZCV occupies bits 31..28, as in the A64 system register.
+@derive(Eq, Hash)
+pub struct Cpu {
+    pub x: [u64; 31] = [0; 31],
+    pub sp: u64 = 0,
+    pub pc: u64 = 0,
+    pub nzcv: u32 = 0,
+    pub v: [u64; 64] = [0; 64],
+    pub fpcr: u32 = 0,
+    pub fpsr: u32 = 0,
+    pub tpidr: u64 = 0,
+    pub isa: u64 = 255,
+    pub exclusive_size: u64 = 0,
+    pub exclusive_address: u64 = 0,
+    pub exclusive_low: u64 = 0,
+    pub exclusive_high: u64 = 0,
+    pub counter: u64 = 0,
+    pub extended: bool = true,
+    pub events: bool = false,
+    pub strict: bool = true,
+    pub instruction_tbi: bool = false,
+    pub data_tbi: bool = false,
+    pub ldapr: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Outcome { Advanced, Unsupported, Syscall, Breakpoint }
+
+/// Standalone EL0 personality. Hosts can restrict optional extensions via isa.
+pub fn Cpu.el0() -> Cpu { Cpu { events: true, strict: false } }
+
+// TBI0 only. Addresses in the upper range keep all 64 bits.
+priv fn untag(address: u64, enabled: bool) -> u64 {
+    if enabled && (address & 0x0080000000000000) == 0 { address & 0x00ffffffffffffff } else { address }
+}
+
+/// Execute one caller-supplied instruction word. Unsupported leaves all state intact.
+pub fn step(mut cpu: Cpu, word: u32) -> Outcome {
+    let saved = cpu.pc
+    cpu.pc = untag(saved, cpu.instruction_tbi)
+    let result = execute(mut cpu, word)
+    if result == .Unsupported || result == .Breakpoint { cpu.pc = saved }
+    if cpu.events && (result == .Advanced || result == .Syscall) {
+        cpu.counter = cpu.counter.wrapping_add(1)
+    }
+    result
+}
+
+priv fn execute(mut cpu: Cpu, word: u32) -> Outcome {
+    match (word >> 25) & 15 {
+        10 | 11 => {
+            if (word & 0xff000000) == 0xd4000000 && cpu.events {
+                if (word & 0xffe0001f) == 0xd4000001 {
+                    cpu.pc = cpu.pc.wrapping_add(4)
+                    return .Syscall
+                }
+                if (word & 0xffe0001f) == 0xd4200000 { return .Breakpoint }
+            }
+            if (word & 0xffc00000) == 0xd5000000 { return system(mut cpu, word) }
+            branch(mut cpu, word)
+        },
+        7 | 15 => simd(mut cpu, word),
+        _ => integer(mut cpu, word),
+    }
+}

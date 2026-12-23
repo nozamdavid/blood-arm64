@@ -1,0 +1,146 @@
+namespace arm64
+
+test "ADR and ADRP sign extend and wrap the current PC or page" {
+    let cpu = Cpu { pc: 0 }
+    assert step(mut cpu, 0x70ffffe0) == .Advanced // adr x0, #-1
+    assert cpu.x[0] == std.u64.MAX
+    assert step(mut cpu, 0xf0ffffe1) == .Advanced // adrp x1, #-4096
+    assert cpu.x[1] == 0xfffffffffffff000
+    assert cpu.pc == 8
+}
+
+test "logical immediate reads ZR, writes SP, and discards ANDS Rd=31" {
+    let cpu = Cpu { sp: std.u64.MAX, nzcv: 0x30000000 }
+    assert step(mut cpu, 0x32009fff) == .Advanced // orr wsp, wzr, #0x00ff00ff
+    assert cpu.sp == 0x00ff00ff
+    assert cpu.nzcv == 0x30000000
+    assert step(mut cpu, 0xf240001f) == .Advanced // tst x0, #1
+    assert cpu.sp == 0x00ff00ff
+    assert cpu.nzcv == 0x40000000
+}
+
+test "BFI preserves surrounding bits, SBFIZ extends, EXTR crosses register boundary" {
+    let cpu = Cpu {}
+    cpu.x[0] = 0x80
+    cpu.x[1] = std.u64.MAX
+    cpu.x[2] = 0x80000000
+    assert step(mut cpu, 0xb3741c01) == .Advanced // bfi x1, x0, #12, #8
+    assert cpu.x[1] == 0xfffffffffff80fff
+    assert step(mut cpu, 0x13181c01) == .Advanced // sbfiz w1, w0, #8, #8
+    assert cpu.x[1] == 0xffff8000
+    assert step(mut cpu, 0x13827c01) == .Advanced // extr w1, w0, w2, #31
+    assert cpu.x[1] == 0x101
+}
+
+test "extended register SP and carry chains include negative inputs" {
+    let cpu = Cpu { sp: 32, nzcv: 0x20000000 }
+    cpu.x[1] = std.u64.MAX
+    assert step(mut cpu, 0x8b2193ff) == .Advanced // add sp, sp, w1, sxtb #4
+    assert cpu.sp == 16
+    assert step(mut cpu, 0xba010002) == .Advanced // adcs x2, x0, x1
+    assert cpu.x[2] == 0
+    assert cpu.nzcv == 0x60000000
+    cpu.nzcv = 0
+    cpu.x[0] = 0x7fffffffffffffff
+    assert step(mut cpu, 0xfa010002) == .Advanced // sbcs x2, x0, x1
+    assert cpu.x[2] == 0x7fffffffffffffff
+    assert cpu.nzcv == 0
+    cpu.x[1] = 0
+    cpu.x[0] = 0x8000000000000000
+    assert step(mut cpu, 0xfa010002) == .Advanced
+    assert cpu.x[2] == 0x7fffffffffffffff
+    assert cpu.nzcv == 0x30000000
+}
+
+test "conditional compare only writes NZCV and conditional select preserves it" {
+    let cpu = Cpu {}
+    cpu.x[0] = 31
+    cpu.x[1] = 2
+    assert step(mut cpu, 0xfa5f080c) == .Advanced // ccmp x0, #31, #12, eq
+    assert cpu.nzcv == 0xc0000000
+    assert step(mut cpu, 0xfa5f080c) == .Advanced
+    assert cpu.nzcv == 0x60000000
+    assert step(mut cpu, 0xba411005) == .Advanced // ccmn x0, x1, #5, ne
+    assert cpu.nzcv == 0x50000000
+    cpu.nzcv = 0
+    assert step(mut cpu, 0x5a810400) == .Advanced // csneg w0, w0, w1, eq
+    assert cpu.x[0] == 0xfffffffe
+    assert cpu.nzcv == 0
+}
+
+test "division by zero and signed MIN / -1 are defined, variable shifts mask their count" {
+    let cpu = Cpu {}
+    cpu.x[0] = 0x8000000000000000
+    cpu.x[1] = std.u64.MAX
+    assert step(mut cpu, 0x9ac10c02) == .Advanced // sdiv x2, x0, x1
+    assert cpu.x[2] == cpu.x[0]
+    cpu.x[0] = 0x80000000
+    cpu.x[1] = 0x100000000
+    assert step(mut cpu, 0x1ac10802) == .Advanced // udiv w2, w0, w1
+    assert cpu.x[2] == 0
+    cpu.x[1] = 63
+    assert step(mut cpu, 0x1ac12802) == .Advanced // asrv w2, w0, w1
+    assert cpu.x[2] == 0xffffffff
+}
+
+test "bit and byte reversal and leading bit counts use the selected width" {
+    let cpu = Cpu {}
+    assert step(mut cpu, 0xdac01002) == .Advanced // clz x2, x0
+    assert cpu.x[2] == 64
+    cpu.x[0] = 0x00000000ffffffff
+    assert step(mut cpu, 0x5ac01402) == .Advanced // cls w2, w0
+    assert cpu.x[2] == 31
+    cpu.x[0] = 0x1122334400000001
+    assert step(mut cpu, 0x5ac00002) == .Advanced // rbit w2, w0
+    assert cpu.x[2] == 0x80000000
+    assert step(mut cpu, 0xdac00802) == .Advanced // rev32 x2, x0
+    assert cpu.x[2] == 0x4433221101000000
+}
+
+test "multiply accumulation wraps and signed high halves differ from unsigned" {
+    let cpu = Cpu {}
+    cpu.x[0] = std.u64.MAX
+    cpu.x[1] = 2
+    cpu.x[2] = 1
+    assert step(mut cpu, 0x9b010802) == .Advanced // madd x2, x0, x1, x2
+    assert cpu.x[2] == std.u64.MAX
+    assert step(mut cpu, 0x9b218802) == .Advanced // smsubl x2, w0, w1, x2
+    assert cpu.x[2] == 1
+    assert step(mut cpu, 0x9b417c02) == .Advanced // smulh x2, x0, x1
+    assert cpu.x[2] == std.u64.MAX
+    assert step(mut cpu, 0x9bc17c02) == .Advanced // umulh x2, x0, x1
+    assert cpu.x[2] == 1
+}
+
+test "CRC32 and CRC32C update the raw accumulator only with feature bit 4" {
+    let cpu = Cpu { isa: 0xef, nzcv: 0x90000000 }
+    cpu.x[0] = 0xffffffff
+    cpu.x[1] = 0x3837363534333231 // ASCII digits 1 through 8 in memory order
+    let before = cpu.clone()
+    assert step(mut cpu, 0x9ac14c02) == .Unsupported
+    assert cpu == before
+    cpu.isa = 16
+    assert step(mut cpu, 0x9ac14c02) == .Advanced
+    assert cpu.x[2] == 0x651f2550
+    assert step(mut cpu, 0x9ac15c02) == .Advanced
+    assert cpu.x[2] == 0x9f787f65
+    assert cpu.nzcv == 0x90000000
+}
+
+test "invalid data processing encodings reject before mutation" {
+    let before = Cpu { pc: 4, sp: 17, nzcv: 0x60000000 }
+    let cpu = before.clone()
+    let words: [u32; 24] = [
+        0x12400000, 0x1200f800, 0x1200fc00, // N on W logical, prefix 1 or 0
+        0x93000000, 0xf3400000, 0x13200000, 0x13008000, // invalid bitfields
+        0x93e00000, 0xb3c00000, 0x13808000, // invalid EXTR
+        0x8b600000, 0x9a000400, 0xba400010, 0xba400400, // extension and carry or compare
+        0x9a800800, 0xba800000, 0xdac10000, 0x5ac00c00, // select and unary
+        0x9ac14000, 0x1ac14c00, 0xbac10800, // wrong CRC size, S on UDIV
+        0x1b200000, 0x9b408000, 0xbb000000, // invalid multiply
+    ]
+    for word in words {
+        assert step(mut cpu, word) == .Unsupported
+        assert cpu == before
+    }
+}

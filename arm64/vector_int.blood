@@ -1,0 +1,260 @@
+namespace arm64
+
+// Build the result separately so that aliased inputs are read before any
+// destination write. Zero initialization also clears inactive lanes.
+@derive(Copy)
+priv struct IntVector {
+    priv halves: [u64; 2] = [0; 2],
+    priv qc: bool = false,
+}
+
+priv fn vi_put(mut result: IntVector, bits: u64, index: u64, value: u64) {
+    let pos = index * bits
+    result.halves[pos / 64] |= (value & lane_mask(bits)) << (pos % 64)
+}
+
+priv fn vi_same_valid(op: u32, scalar: bool, u: bool, bits: u64) -> bool {
+    match op {
+        1 | 5 | 9 | 11 => true,
+        6 | 7 | 8 | 10 | 16 | 17 => !scalar || bits == 64,
+        22 => bits == 16 || bits == 32,
+        23 => !scalar && !u,
+        19 => !scalar && (if u { bits == 8 } else { bits < 64 }),
+        0 | 2 | 4 | 12 | 13 | 14 | 15 | 18 | 20 | 21 => !scalar && bits < 64,
+        _ => false,
+    }
+}
+
+priv fn vi_same(cpu: Cpu, word: u32, bits: u64, count: u64, scalar: bool, u: bool) -> Option<IntVector> {
+    let op = (word >> 11) & 31
+    if !vi_same_valid(op, scalar, u, bits) { return .None }
+    let rn = ((word >> 5) & 31).to_u64()
+    let rm = ((word >> 16) & 31).to_u64()
+    let rd = (word & 31).to_u64()
+    let result = IntVector {}
+    for i in 0..count {
+        let a = lane(cpu, rn, bits, i)
+        let b = lane(cpu, rm, bits, i)
+        if op == 20 || op == 21 || op == 23 {
+            let from = if i < count / 2 { rn } else { rm }
+            let start = (i * 2) % count
+            a = lane(cpu, from, bits, start)
+            b = lane(cpu, from, bits, start + 1)
+        }
+        let d = lane(cpu, rd, bits, i)
+        let value = vi_binary(op, u, bits, a, b, d, mut result.qc)
+        vi_put(mut result, bits, i, value)
+    }
+    .Some(result)
+}
+
+priv fn vi_reduce(cpu: Cpu, word: u32, bits: u64, count: u64, scalar: bool, u: bool) -> Option<IntVector> {
+    let op = (word >> 12) & 31
+    let rn = ((word >> 5) & 31).to_u64()
+    let result = IntVector {}
+    if scalar {
+        if bits != 64 || u || op != 27 { return .None }
+        result.halves[0] = cpu.v[2 * rn].wrapping_add(cpu.v[2 * rn + 1])
+        return .Some(result)
+    }
+    if bits == 64 || count < 4 { return .None }
+    if op != 3 && op != 10 && op != 26 && (op != 27 || u) { return .None }
+    let value: u64 = 0
+    for i in 0..count {
+        let a = lane(cpu, rn, bits, i)
+        if op == 3 || op == 27 {
+            value = value.wrapping_add(vi_extend(a, bits, u).to_u64())
+        } else {
+            let greater = vi_extend(a, bits, u) > vi_extend(value, bits, u)
+            if i == 0 || greater == (op == 10) { value = a }
+        }
+    }
+    let out_bits = if op == 3 { bits * 2 } else { bits }
+    vi_put(mut result, out_bits, 0, value)
+    .Some(result)
+}
+
+// Reciprocal estimates only depend on the high nine input bits. For RSQRT
+// find the last trial whose square times the bucket midpoint is below 2^28.
+priv fn vi_estimate(a: u64, sqrt: bool) -> u64 {
+    let bucket = a >> 23
+    if !sqrt {
+        if bucket < 256 { return 0xffffffff }
+        let estimate = 524288 / (2 * bucket + 1)
+        return ((estimate + 1) / 2) << 23
+    }
+    if bucket < 128 { return 0xffffffff }
+    let midpoint = if bucket < 256 { 2 * bucket + 1 } else { 4 * (bucket / 2) + 2 }
+    let lo: u64 = 512
+    let hi: u64 = 1024
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if midpoint * mid * mid < 268435456 { lo = mid } else { hi = mid }
+    }
+    ((lo + 1) / 2) << 23
+}
+
+priv fn vi_unary(op: u32, u: bool, bits: u64, a: u64, d: u64, mut qc: bool) -> u64 {
+    let mask = lane_mask(bits)
+    let negative = signed_lane(a, bits) < 0
+    match op {
+        3 => vi_sat_add(d, a, bits, !u, u, false, mut qc),
+        4 => {
+            if u { return a.leading_zeros() - mask.leading_zeros() }
+            let magnitude = if negative { mask ^ a } else { a }
+            magnitude.leading_zeros() - mask.leading_zeros() - 1
+        },
+        5 => if u { mask ^ a } else { a.popcount() },
+        7 | 11 => {
+            if op == 7 && a == (1 << (bits - 1)) {
+                qc = true
+                return a - 1
+            }
+            if u || negative { (a ^ mask).wrapping_add(1) } else { a }
+        },
+        8 => if !negative && (u || a != 0) { mask } else { 0 },
+        9 => if a == 0 || (u && negative) { mask } else { 0 },
+        10 => if negative { mask } else { 0 },
+        _ => vi_estimate(a, u),
+    }
+}
+
+// XTN truncates. The other narrow forms clamp to signed or unsigned
+// destination bounds and contribute to the cumulative saturation flag.
+priv fn vi_narrow(op: u32, u: bool, bits: u64, a: u64, mut qc: bool) -> u64 {
+    let mask = lane_mask(bits)
+    if op == 18 && !u { return a }
+    if op == 20 && u {
+        if a <= mask { return a }
+        qc = true
+        return mask
+    }
+    let x = signed_lane(a, bits * 2)
+    let hi = if u { mask } else { mask >> 1 }
+    let lo: i64 = if u { 0 } else { -hi.to_i64() - 1 }
+    if x < lo {
+        qc = true
+        return lo.to_u64()
+    }
+    if x > hi.to_i64() {
+        qc = true
+        return hi
+    }
+    x.to_u64()
+}
+
+priv fn vi_misc(cpu: Cpu, word: u32, bits: u64, count: u64, scalar: bool, u: bool) -> Option<IntVector> {
+    let op = (word >> 12) & 31
+    let q = (word & 0x40000000) != 0
+    let rd = (word & 31).to_u64()
+    let rn = ((word >> 5) & 31).to_u64()
+    let result = IntVector {}
+    match op {
+        0 | 1 => {
+            let container: u64 = if op == 1 { 16 } else if u { 32 } else { 64 }
+            if scalar || bits >= container || (op == 1 && u) { return .None }
+            let reverse = container / bits - 1
+            for i in 0..count { vi_put(mut result, bits, i, lane(cpu, rn, bits, i ^ reverse)) }
+        },
+        2 | 6 => {
+            if scalar || bits == 64 { return .None }
+            for i in 0..(count / 2) {
+                let left = vi_extend(lane(cpu, rn, bits, 2 * i), bits, u)
+                let right = vi_extend(lane(cpu, rn, bits, 2 * i + 1), bits, u)
+                let acc = if op == 6 { lane(cpu, rd, bits * 2, i) } else { 0 }
+                vi_put(mut result, bits * 2, i, acc.wrapping_add((left + right).to_u64()))
+            }
+        },
+        18 | 20 => {
+            if bits == 64 || (scalar && op == 18 && !u) { return .None }
+            let start: u64 = 0
+            if !scalar && q {
+                result.halves[0] = cpu.v[2 * rd]
+                start = 64 / bits
+            }
+            let n: u64 = if scalar { 1 } else { 64 / bits }
+            for i in 0..n {
+                let value = vi_narrow(op, u, bits, lane(cpu, rn, bits * 2, i), mut result.qc)
+                vi_put(mut result, bits, start + i, value)
+            }
+        },
+        19 => {
+            if scalar || !u || bits == 64 { return .None }
+            let n = 64 / bits
+            let start = if q { n } else { 0 }
+            for i in 0..n { vi_put(mut result, 2 * bits, i, lane(cpu, rn, bits, start + i) << bits) }
+        },
+        3 | 4 | 5 | 7 | 8 | 9 | 10 | 11 | 28 => {
+            if scalar && op != 3 && op != 7 && bits != 64 { return .None }
+            if (op == 4 && bits == 64) || (op == 10 && u) || (op == 28 && bits != 32) { return .None }
+            if op == 5 && bits != 8 {
+                // RBIT has size=01 but still operates on bytes.
+                if !u || bits != 16 { return .None }
+                for i in 0..(2 * count) {
+                    vi_put(mut result, 8, i, lane(cpu, rn, 8, i).reverse_bits() >> 56)
+                }
+                return .Some(result)
+            }
+            for i in 0..count {
+                let a = lane(cpu, rn, bits, i)
+                let d = lane(cpu, rd, bits, i)
+                let value = vi_unary(op, u, bits, a, d, mut result.qc)
+                vi_put(mut result, bits, i, value)
+            }
+        },
+        _ => return .None,
+    }
+    .Some(result)
+}
+
+// Each word accumulates four byte products. Indexed forms select one
+// 32-bit group of Vm (H:L) for all lanes, even with a 64-bit destination.
+priv fn vi_dot(cpu: Cpu, word: u32, indexed: bool) -> IntVector {
+    let count: u64 = if (word & 0x40000000) != 0 { 4 } else { 2 }
+    let u = (word & 0x20000000) != 0
+    let rn = ((word >> 5) & 31).to_u64()
+    let rm = ((word >> 16) & 31).to_u64()
+    let rd = (word & 31).to_u64()
+    let selected = (((word >> 10) & 2) | ((word >> 21) & 1)).to_u64()
+    let result = IntVector {}
+    for i in 0..count {
+        let group = if indexed { selected } else { i }
+        let sum = lane(cpu, rd, 32, i).to_i64()
+        for j in 0..4 {
+            let a = vi_extend(lane(cpu, rn, 8, i * 4 + j), 8, u)
+            let b = vi_extend(lane(cpu, rm, 8, group * 4 + j), 8, u)
+            sum += a * b
+        }
+        vi_put(mut result, 32, i, sum.to_u64())
+    }
+    result
+}
+
+priv fn vector_int(mut cpu: Cpu, word: u32) -> Outcome {
+    let scalar = (word & 0x10000000) != 0
+    let q = (word & 0x40000000) != 0
+    let u = (word & 0x20000000) != 0
+    let bits: u64 = 8 << ((word >> 22) & 3).to_u64()
+    if !q && (scalar || bits == 64) { return .Unsupported }
+    let width: u64 = if q { 128 } else { 64 }
+    let count = if scalar { 1 } else { width / bits }
+    let group = word & 0x8f3e0c00
+    let output = if (word & 0x8f200400) == 0x0e200400 {
+        vi_same(cpu, word, bits, count, scalar, u)
+    } else if (word & 0x9fe0fc00) == 0x0e809400 && (cpu.isa & 0x200) != 0 {
+        Option.Some(vi_dot(cpu, word, false))
+    } else if group == 0x0e200800 {
+        vi_misc(cpu, word, bits, count, scalar, u)
+    } else if group == 0x0e300800 {
+        vi_reduce(cpu, word, bits, count, scalar, u)
+    } else {
+        return .Unsupported
+    }
+    let .Some(result) = output else { return .Unsupported }
+    let index = 2 * (word & 31).to_u64()
+    cpu.v[index] = result.halves[0]
+    cpu.v[index + 1] = result.halves[1]
+    if result.qc { cpu.fpsr |= 0x08000000 }
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-arm64 · Linux console</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./xterm.css">
+  <link rel="stylesheet" href="./console.css">
+</head>
+<body>
+  <header>
+    <h1><svg aria-hidden="true" viewBox="0 0 32 32"><path fill="currentColor" d="M3 5h9l9 11-9 11H3l9-11zm17 17h10v5H16z"/></svg>blood-arm64</h1>
+    <span id="state" role="status">Booting Linux</span>
+    <button id="restart" title="Discard this machine and start again">Restart</button>
+  </header>
+  <main>
+    <section aria-label="Linux console" id="terminal"></section>
+    <div class="tools">
+      <strong>Run</strong>
+      <button data-command="uname -a">Kernel</button>
+      <button data-command="cat /proc/cpuinfo">CPU</button>
+      <button data-command="free -m">Memory</button>
+      <button data-command="ls -la /">Files</button>
+      <button data-command="poweroff">Power off</button>
+    </div>
+  </main>
+  <footer>
+    <span><b>Blood ARM64</b></span>
+    <span><output id="blood">0</output> instructions</span>
+    <span><output id="syscalls">0</output> syscalls</span>
+    <span><output id="faults">0</output> page faults</span>
+    <span>1 CPU · 256 MiB · RAM only</span>
+  </footer>
+  <script type="module" src="./console.mjs"></script>
+</body>
+</html>

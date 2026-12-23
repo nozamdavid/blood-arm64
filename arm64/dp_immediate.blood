@@ -1,0 +1,100 @@
+namespace arm64
+
+// A logical immediate consists of a power-of-two element with a contiguous
+// run of ones, repeated across the register, then rotated right.
+priv fn logical_mask(word: u32, mask: u64) -> Option<u64> {
+    let s = (word >> 10) & 63
+    let n = (word >> 22) & 1
+    if n == 1 && mask == 0xffffffff { return .None }
+    let prefix = (n << 6) | (63 ^ s)
+    if prefix < 2 { return .None }
+    let size: u32 = 64
+    while size > prefix { size >>= 1 }
+    let count = (s & (size - 1)) + 1
+    if count == size { return .None }
+    let pattern = std.u64.MAX >> (64 - count)
+    while size < 64 {
+        pattern |= pattern << size
+        size *= 2
+    }
+    .Some(pattern.rotate_right(((word >> 16) & 63).to_u64()) & mask)
+}
+
+// R <= S extracts source bits S..R into the low bits. Otherwise insert
+// source bits S..0 at bit width-R. BFM preserves bits outside the field.
+priv fn bitfield(word: u32, src: u64, dst: u64, mask: u64) -> Option<u64> {
+    let op = (word >> 29) & 3
+    let width: u32 = if mask == 0xffffffff { 32 } else { 64 }
+    let r = (word >> 16) & 63
+    let s = (word >> 10) & 63
+    if op == 3 || ((word >> 22) & 1) != (word >> 31) || r >= width || s >= width { return .None }
+    let from = if r <= s { r } else { 0 }
+    let pos = if r <= s { 0 } else { width - r }
+    let count = s + 1 - from
+    let field = (std.u64.MAX >> (64 - count)) << pos
+    let result = ((src >> from) << pos) & field
+    if op == 1 {
+        result |= dst & ~field
+    } else if op == 0 && ((src >> s) & 1) != 0 {
+        result |= ~(std.u64.MAX >> (64 - (count + pos)))
+    }
+    .Some(result & mask)
+}
+
+priv fn dp_immediate(mut cpu: Cpu, word: u32, rn: u64, rd: u64, mask: u64) -> Outcome {
+    let op = (word >> 29) & 3
+    let result: u64 = 0
+    let write_sp = false
+    match (word >> 23) & 7 {
+        0 | 1 => {
+            // ADR and ADRP both write a full X register.
+            let field = (((word >> 5) & 0x7ffff) << 2) | op
+            let offset = ((field << 11).to_i32() >> 11).to_u64()
+            result = if (word >> 31) == 0 {
+                cpu.pc.wrapping_add(offset)
+            } else {
+                (cpu.pc & 0xfffffffffffff000).wrapping_add(offset << 12)
+            }
+        },
+        2 => {
+            let b = ((word >> 10) & 0xfff).to_u64()
+            if (word & 0x00400000) != 0 { b <<= 12 }
+            let source = if rn == 31 { cpu.sp } else { cpu.x[rn] }
+            result = add_sub(mut cpu, word, source & mask, b, mask)
+            write_sp = (op & 1) == 0
+        },
+        4 => {
+            let .Some(b) = logical_mask(word, mask) else { return .Unsupported }
+            let a = read_zr(cpu, rn) & mask
+            result = logical(mut cpu, word, a, b, mask)
+            write_sp = op != 3
+        },
+        5 => {
+            let lane = ((word >> 21) & 3) * 16
+            if op == 1 || (mask == 0xffffffff && lane >= 32) { return .Unsupported }
+            let field = ((word >> 5) & 0xffff).to_u64() << lane
+            let lane_mask: u64 = 0xffff
+            result = match op {
+                0 => field ^ mask,
+                2 => field,
+                _ => (read_zr(cpu, rd) & (mask ^ (lane_mask << lane))) | field,
+            }
+        },
+        6 => {
+            let .Some(value) = bitfield(word, read_zr(cpu, rn), read_zr(cpu, rd), mask) else { return .Unsupported }
+            result = value
+        },
+        7 => {
+            let width: u32 = if mask == 0xffffffff { 32 } else { 64 }
+            let lsb = (word >> 10) & 63
+            if op != 0 || (word & 0x200000) != 0 || ((word >> 22) & 1) != (word >> 31) || lsb >= width {
+                return .Unsupported
+            }
+            let lo = read_zr(cpu, ((word >> 16) & 31).to_u64()) & mask
+            result = lo >> lsb
+            if lsb != 0 { result |= (read_zr(cpu, rn) << (width - lsb)) & mask }
+        },
+        _ => return .Unsupported,
+    }
+    finish_integer(mut cpu, rd, result, write_sp)
+}

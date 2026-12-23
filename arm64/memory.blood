@@ -1,0 +1,132 @@
+namespace arm64
+
+pub const READ: u8 = 1
+pub const WRITE: u8 = 2
+pub const EXECUTE: u8 = 4
+
+@derive(Copy, Eq, Hash)
+pub enum Access { Fetch, Load, Store }
+
+@derive(Copy, Eq, Hash)
+pub enum FaultKind { Alignment, Bounds, Permission }
+
+/// Address and width describe the attempted transfer, including on partial overlap.
+@derive(Copy, Eq, Hash)
+pub struct Fault {
+    pub kind: FaultKind,
+    pub access: Access,
+    pub address: u64,
+    pub width: u64,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Tick {
+    Advanced,
+    Syscall { imm: u32 },
+    Breakpoint { imm: u32 },
+    Unsupported { word: u32 },
+    InvalidMap,
+    Faulted { fault: Fault },
+}
+
+// Validate every byte before the first read or write. The offset subtraction
+// and remaining-length test also work for a region ending at u64.MAX.
+priv fn validate(perms: [u8], base: u64, address: u64, width: u64, access: Access) -> Option<Fault> {
+    validate_span(perms, base, address, width, access, true)
+}
+
+priv fn validate_span(perms: [u8], base: u64, address: u64, width: u64, access: Access, aligned: bool) -> Option<Fault> {
+    let fault = Fault { kind: .Alignment, access, address, width }
+    if aligned && address % width != 0 { return .Some(fault) }
+    fault.kind = .Bounds
+    if address < base || width > perms.len() { return .Some(fault) }
+    let offset = address - base
+    if offset > perms.len() - width { return .Some(fault) }
+    let required = match access {
+        .Fetch => EXECUTE,
+        .Load => READ,
+        .Store => WRITE,
+    }
+    fault.kind = .Permission
+    for i in 0..width {
+        if (perms[offset + i] & required) == 0 { return .Some(fault) }
+    }
+    .None
+}
+
+priv fn read_le(data: [u8], offset: u64, width: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..width {
+        value |= data[offset + i].to_u64() << (8 * i)
+    }
+    value
+}
+
+/// Fetch and retire at most one instruction from a contiguous guest mapping.
+/// Permissions have one R/W/X bit mask per byte. Rejection never changes state.
+pub fn tick(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64) -> Tick {
+    if data.len() != perms.len() || (data.len() > 0 && data.len() - 1 > std.u64.MAX - base) {
+        return .InvalidMap
+    }
+    let pc = untag(cpu.pc, cpu.instruction_tbi)
+    if validate(perms, base, pc, 4, .Fetch) is .Some(fault) {
+        return .Faulted { fault }
+    }
+    let word = read_le(data, pc - base, 4).to_u32()
+    return retire(mut cpu, mut data, perms, base, word, pc)
+}
+
+/// Execute a fetched instruction against a caller-supplied data window.
+/// Bounds faults report the first missing element, with no retirement.
+/// A host with paged memory may translate that span and retry the same word.
+pub fn execute_word(mut cpu: Cpu, word: u32, mut data: [u8], perms: [u8], base: u64) -> Tick {
+    if data.len() != perms.len() || (data.len() > 0 && data.len() - 1 > std.u64.MAX - base) {
+        return .InvalidMap
+    }
+    let pc = untag(cpu.pc, cpu.instruction_tbi)
+    retire(mut cpu, mut data, perms, base, word, pc)
+}
+
+priv fn retire(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32, pc: u64) -> Tick {
+    let saved = cpu.pc
+    cpu.pc = pc
+    let result = dispatch(mut cpu, mut data, perms, base, word)
+    if result is .Advanced || result is .Syscall { .. } {
+        if cpu.events { cpu.counter = cpu.counter.wrapping_add(1) }
+    } else {
+        cpu.pc = saved
+    }
+    result
+}
+
+priv fn dispatch(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32) -> Tick {
+    if (word & 0x0a000000) == 0x08000000 {
+        if (word & 0xbe000000) == 0x0c000000 {
+            if !cpu.extended { return .Unsupported { word } }
+            return vector_transfer(mut cpu, mut data, perms, base, word)
+        }
+        if (word & 0x3f000000) == 0x08000000 || (word & 0x3f200c00) == 0x38200000 {
+            if !cpu.extended { return .Unsupported { word } }
+            return atomic_transfer(mut cpu, mut data, perms, base, word)
+        }
+        return transfer(mut cpu, mut data, perms, base, word)
+    }
+    if cpu.extended && (word & 0xfffff0e0) == 0xd50b7020 {
+        return cache_op(mut cpu, mut data, perms, base, word)
+    }
+    let imm = (word >> 5) & 0xffff
+    match execute(mut cpu, word) {
+        .Advanced => .Advanced,
+        .Syscall => .Syscall { imm },
+        .Breakpoint => .Breakpoint { imm },
+        .Unsupported => .Unsupported { word },
+    }
+}
+
+priv fn write_le(mut data: [u8], offset: u64, width: u64, value: u64) {
+    for i in 0..width { data[offset + i] = (value >> (8 * i)).to_u8() }
+}
+
+priv fn validate_data(cpu: Cpu, perms: [u8], base: u64, address: u64, width: u64, access: Access) -> Option<Fault> {
+    validate_span(perms, base, address, width, access, cpu.strict)
+}

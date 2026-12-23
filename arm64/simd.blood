@@ -1,0 +1,25 @@
+namespace arm64
+
+// Called only for op0=x111. Keep the scalar, crypto and move spaces
+// disjoint before trying the narrower AdvSIMD arithmetic tables.
+priv fn simd(mut cpu: Cpu, word: u32) -> Outcome {
+    if !cpu.extended { return .Unsupported }
+    let top = word >> 28
+    if (top & 5) == 1 { return scalar_fp(mut cpu, word) }
+    if top == 12 { return vector_crypto(mut cpu, word) }
+    if top >= 8 { return .Unsupported }
+    if (word & 0xff3e0c00) == 0x4e280800 || (word & 0xff208c00) == 0x5e000000 ||
+        (word & 0xff3e0c00) == 0x5e280800 || (word & 0xbfe0fc00) == 0x0ee0e000 {
+        return vector_crypto(mut cpu, word)
+    }
+    if (top & 1) != 0 {
+        if (word & 0xdfe08400) == 0x5e000400 { return vector_move(mut cpu, word) }
+    } else if (word & 0x9fe08400) == 0x0e000400 || (word & 0xbf208c00) == 0x0e000000 ||
+        (word & 0xbf208c00) == 0x0e000800 || (word & 0xbf208400) == 0x2e000000 ||
+        (word & 0x9ff80400) == 0x0f000400 || (word & 0x9f20fc00) == 0x0e201c00 {
+        return vector_move(mut cpu, word)
+    }
+    if vector_int(mut cpu, word) is .Advanced { return .Advanced }
+    if vector_long(mut cpu, word) is .Advanced { return .Advanced }
+    vector_fp(mut cpu, word)
+}

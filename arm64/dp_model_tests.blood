@@ -1,0 +1,105 @@
+namespace arm64.dp_tests
+
+// Enumerate every logical-mask field and every bitfield rotation / endpoint.
+// A state names one input. Each terminal invariant executes a real step from
+// the same fixture, keeping the search graph small even with full EL0 state.
+@derive(Copy)
+priv struct Masks {}
+
+impl verify.Named<u32> for Masks {
+    fn action_name(_m: Self, word: u32) -> str { "word ${word}" }
+}
+
+impl verify.Model<u32, u32> for Masks {
+    fn init(_m: Self, mut out: Vec<u32>) { out.push(0) }
+
+    fn actions(_m: Self, state: u32, mut out: Vec<u32>) {
+        if state != 0 { return }
+        for sf in 0..2 {
+            let width_bit = sf.to_u32() << 31
+            for fields in 0..4096 {
+                let base = width_bit | (fields.to_u32() << 10)
+                // ORR Rd, ZR, #mask, with each N value.
+                out.push(0x320003e2 | base)
+                out.push(0x324003e2 | base)
+                // SBFM, BFM and UBFM Rd, Rn, #r, #s with N=sf.
+                for op in 0..3 {
+                    out.push(0x13000002 | base | (sf.to_u32() << 22) | (op.to_u32() << 29))
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, _s: u32, word: u32) -> Option<u32> { .Some(word) }
+
+    fn check(_m: Self, word: u32, mut broken: Vec<verify.FailureId>) {
+        if word == 0 { return }
+        let expected = arm64.Cpu { pc: 0x1000, sp: 77, nzcv: 0xa0000000, events: true }
+        expected.x[0] = 0xb63c1a8da255cab5
+        expected.x[2] = 0x5ca7def102db65ac
+        let actual = expected.clone()
+        let outcome = arm64.step(mut actual, word)
+        let result = reference(word, expected.x[0], expected.x[2])
+        let target: arm64.Outcome = .Unsupported
+        if result is .Some(value) {
+            target = .Advanced
+            expected.pc += 4
+            expected.counter = 1
+            expected.x[2] = value
+        }
+        if actual != expected || outcome != target {
+            broken.push(verify.FailureId.invariant("masks", .Custom("word ${word}")))
+        }
+    }
+}
+
+// Construct the result one bit at a time without rotating or replicating a mask.
+priv fn reference(word: u32, src: u64, old: u64) -> Option<u64> {
+    let width: u64 = if word >> 31 == 0 { 32 } else { 64 }
+    let r = ((word >> 16) & 63).to_u64()
+    let s = ((word >> 10) & 63).to_u64()
+    let result: u64 = 0
+    if (word & 0x01000000) == 0 {
+        let size: u64 = if (word & 0x400000) != 0 { 64 }
+            else if s < 32 { 32 }
+            else if s < 48 { 16 }
+            else if s < 56 { 8 }
+            else if s < 60 { 4 }
+            else if s < 62 { 2 }
+            else { 1 }
+        let count = s % size + 1
+        if size > width || count == size { return .None }
+        for i in 0..width {
+            if (i + r) % size < count { result |= 1 << i }
+        }
+    } else {
+        if r >= width || s >= width { return .None }
+        let op = (word >> 29) & 3
+        let end = (s + width - r) % width
+        for i in 0..width {
+            let index = (i + r) % width
+            let bit: u64 = 0
+            if i <= end && index <= s {
+                bit = (src >> index) & 1
+            } else if op == 1 {
+                bit = (old >> i) & 1
+            } else if op == 0 && i > end {
+                bit = (src >> s) & 1
+            }
+            result |= bit << i
+        }
+    }
+    .Some(result)
+}
+
+test "all ORR immediate mask fields and matching-N bitfield encodings" {
+    let result = verify.spec<Masks, u32, u32>(Masks {}).try_explore(.{ name: "masks" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert edges == 40960
+        assert states == 40961
+        assert depth == 1
+    } else {
+        assert false
+    }
+}

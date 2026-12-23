@@ -1,0 +1,429 @@
+namespace arm64
+
+// Finite values use (hi + lo/2^64) * 2^(exp-61), normalized to bit 61.
+// Two limbs retain the entire 106-bit product until after FMA cancellation.
+// The bottom bit accumulates any nonzero tail shifted beyond the limbs.
+@derive(Copy)
+priv struct FpValue {
+    priv neg: bool,
+    priv exp: i32 = 0,
+    priv hi: u64 = 0,
+    priv lo: u64 = 0,
+}
+
+@derive(Copy)
+priv struct FpFormat {
+    priv frac: u64,
+    priv bias: i32,
+    priv sign: u64,
+    priv inf: u64,
+    priv quiet: u64,
+}
+
+priv fn fp_fmt(wide: bool) -> FpFormat {
+    if wide {
+        FpFormat { frac: 52, bias: 1023, sign: 0x8000000000000000, inf: 0x7ff0000000000000, quiet: 0x8000000000000 }
+    } else {
+        FpFormat { frac: 23, bias: 127, sign: 0x80000000, inf: 0x7f800000, quiet: 0x400000 }
+    }
+}
+
+priv fn fp_type(t: u32) -> FpFormat {
+    if t == 3 { FpFormat { frac: 10, bias: 15, sign: 0x8000, inf: 0x7c00, quiet: 0x200 } }
+    else { fp_fmt(t == 1) }
+}
+
+priv fn fp_clean(mut c: Cpu, f: FpFormat, raw: u64) -> u64 {
+    let mag = raw & (f.sign - 1)
+    if f.frac != 10 && (c.fpcr & 0x1000000) != 0 && mag != 0 && mag < (1 << f.frac) {
+        c.fpsr |= 128
+        return raw & f.sign
+    }
+    raw & (f.sign | (f.sign - 1))
+}
+
+priv fn fp_nan(f: FpFormat, raw: u64) -> bool { (raw & (f.sign - 1)) > f.inf }
+
+priv fn fp_snan(f: FpFormat, raw: u64) -> bool { fp_nan(f, raw) && (raw & f.quiet) == 0 }
+
+priv fn fp_invalid(mut c: Cpu, f: FpFormat) -> u64 {
+    c.fpsr |= 1
+    f.inf | f.quiet
+}
+
+priv fn fp_propagate(mut c: Cpu, f: FpFormat, a: u64, b: u64, d: u64) -> u64 {
+    let inputs: [u64; 3] = [a, b, d]
+    for x in inputs {
+        if fp_snan(f, x) {
+            c.fpsr |= 1
+            if (c.fpcr & 0x2000000) != 0 { return f.inf | f.quiet }
+            return x | f.quiet
+        }
+    }
+    if (c.fpcr & 0x2000000) == 0 {
+        for x in inputs { if fp_nan(f, x) { return x } }
+    }
+    f.inf | f.quiet
+}
+
+priv fn fp_one() -> u64 { 1 << 61 }
+
+priv fn fp_normal(v: FpValue) -> FpValue {
+    let n = v
+    if n.hi == 0 {
+        if n.lo == 0 { return n }
+        n.hi = n.lo
+        n.lo = 0
+        n.exp -= 64
+    }
+    let zeros = n.hi.leading_zeros()
+    if zeros < 2 {
+        let count = 2 - zeros
+        let bits = n.lo & ((1 << count) - 1)
+        n.lo = (n.hi << (64 - count)) | (n.lo >> count)
+        if bits != 0 { n.lo |= 1 }
+        n.hi >>= count
+        n.exp += count.to_i32()
+    } else if zeros > 2 {
+        let count = zeros - 2
+        n.hi = (n.hi << count) | (n.lo >> (64 - count))
+        n.lo <<= count
+        n.exp -= count.to_i32()
+    }
+    n
+}
+
+priv fn fp_finite(f: FpFormat, raw: u64) -> FpValue {
+    let mag = raw & (f.sign - 1)
+    let e = (mag >> f.frac).to_i32()
+    let h = (mag & ((1 << f.frac) - 1)) << (61 - f.frac)
+    let v = FpValue { neg: raw >= f.sign, exp: e - f.bias, hi: h }
+    if e == 0 {
+        v.exp += 1
+        return fp_normal(v)
+    }
+    v.hi |= fp_one()
+    v
+}
+
+priv fn fp_shift(mut n: FpValue, count: u64) {
+    if count == 0 { return }
+    let shift = count
+    let sticky = false
+    if shift >= 64 {
+        sticky = n.lo != 0
+        n.lo = n.hi
+        n.hi = 0
+        shift -= 64
+    }
+    if shift >= 64 {
+        sticky = sticky || n.lo != 0
+        n.lo = 0
+    } else if shift > 0 {
+        sticky = sticky || (n.lo << (64 - shift)) != 0
+        n.lo = (n.hi << (64 - shift)) | (n.lo >> shift)
+        n.hi >>= shift
+    }
+    if sticky { n.lo |= 1 }
+}
+
+priv fn fp_sum(a: FpValue, b: FpValue, mode: u32) -> FpValue {
+    if a.hi == 0 && b.hi == 0 {
+        return FpValue { neg: if a.neg == b.neg { a.neg } else { mode == 2 } }
+    }
+    if a.hi == 0 { return b }
+    if b.hi == 0 { return a }
+    let swap = a.exp < b.exp || (a.exp == b.exp && (a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)))
+    let big = if swap { b } else { a }
+    let small = if swap { a } else { b }
+    fp_shift(mut small, (big.exp - small.exp).to_u64())
+    if big.neg == small.neg {
+        let (low, carry) = big.lo.carrying_add(small.lo, false)
+        big.lo = low
+        big.hi += small.hi
+        if carry { big.hi += 1 }
+    } else {
+        let (low, borrow) = big.lo.borrowing_sub(small.lo, false)
+        big.lo = low
+        big.hi -= small.hi
+        if borrow { big.hi -= 1 }
+        if big.hi == 0 && big.lo == 0 { big.neg = mode == 2 }
+    }
+    fp_normal(big)
+}
+
+priv fn fp_product(a: FpValue, b: FpValue) -> FpValue {
+    let prod = a.hi.mul_wide(b.hi)
+    fp_normal(FpValue {
+        neg: a.neg != b.neg, exp: a.exp + b.exp,
+        hi: (prod.hi << 3) | (prod.lo >> 61), lo: prod.lo << 3,
+    })
+}
+
+priv fn fp_quotient(a: FpValue, b: FpValue) -> FpValue {
+    let r = a.hi
+    let q: u64 = 0
+    for _i in 0..62 {
+        q <<= 1
+        if r >= b.hi {
+            r -= b.hi
+            q |= 1
+        }
+        r <<= 1
+    }
+    if r != 0 { q |= 1 }
+    fp_normal(FpValue { neg: a.neg != b.neg, exp: a.exp - b.exp, hi: q })
+}
+
+priv fn fp_increment(q: u64, tail: u64, half: u64, neg: bool, mode: u32) -> bool {
+    if tail == 0 { return false }
+    match mode {
+        0 => tail > half || (tail == half && (q & 1) != 0),
+        1 => !neg,
+        2 => neg,
+        4 => tail >= half,
+        _ => false,
+    }
+}
+
+// One final rounding for all finite arithmetic, including fused operations.
+priv fn fp_pack(mut c: Cpu, f: FpFormat, v: FpValue, mode: u32) -> u64 {
+    let sign: u64 = if v.neg { f.sign } else { 0 }
+    if v.hi == 0 { return sign }
+    let n = v
+    let exponent = n.exp + f.bias
+    let tiny = exponent <= 0
+    if tiny {
+        if f.frac != 10 && (c.fpcr & 0x1000000) != 0 {
+            c.fpsr |= 8
+            return sign
+        }
+        fp_shift(mut n, (1 - exponent).to_u64())
+        exponent = 1
+    }
+    let drop = 61 - f.frac
+    let q = n.hi >> drop
+    let tail = n.hi & ((1 << drop) - 1)
+    if n.lo != 0 { tail |= 1 }
+    if fp_increment(q, tail, 1 << (drop - 1), n.neg, mode) { q += 1 }
+    if q == (1 << (f.frac + 1)) {
+        exponent += 1
+        q >>= 1
+    }
+    let alt = f.frac == 10 && (c.fpcr & 0x4000000) != 0
+    if exponent > 2 * f.bias {
+        if alt {
+            if exponent > 2 * f.bias + 1 {
+                c.fpsr |= 1
+                return sign | (f.sign - 1)
+            }
+        } else {
+            c.fpsr |= 20
+            if mode == 0 || (mode == 1 && !n.neg) || (mode == 2 && n.neg) { return sign | f.inf }
+            return sign | (f.inf - 1)
+        }
+    }
+    if tail != 0 {
+        c.fpsr |= 16
+        if tiny { c.fpsr |= 8 }
+    }
+    sign | (((exponent - 1).to_u64() << f.frac) + q)
+}
+
+priv fn fp_mode(c: Cpu) -> u32 { (c.fpcr >> 22) & 3 }
+
+priv fn fp_greater(f: FpFormat, x: u64, y: u64) -> bool {
+    if ((x | y) & (f.sign - 1)) == 0 { return false }
+    if x >= f.sign { y >= f.sign && x < y } else { y >= f.sign || x > y }
+}
+
+priv fn fp_compare(mut cpu: Cpu, wide: bool, a: u64, b: u64, signal: bool) -> u32 {
+    let f = fp_fmt(wide)
+    let x = fp_clean(mut cpu, f, a)
+    let y = fp_clean(mut cpu, f, b)
+    if fp_nan(f, x) || fp_nan(f, y) {
+        if signal || fp_snan(f, x) || fp_snan(f, y) { cpu.fpsr |= 1 }
+        return 0x30000000
+    }
+    if fp_greater(f, x, y) { return 0x20000000 }
+    if fp_greater(f, y, x) { return 0x80000000 }
+    0x60000000
+}
+
+priv fn fp_binary(mut cpu: Cpu, wide: bool, op: u32, a: u64, b: u64) -> u64 {
+    let f = fp_fmt(wide)
+    if op == 8 { return fp_binary(mut cpu, wide, 0, a, b) ^ f.sign }
+    let x = fp_clean(mut cpu, f, a)
+    let y = fp_clean(mut cpu, f, b)
+    let mag_x = x & (f.sign - 1)
+    let mag_y = y & (f.sign - 1)
+    if mag_x > f.inf || mag_y > f.inf {
+        if op == 6 || op == 7 {
+            if mag_x <= f.inf && !fp_snan(f, y) { return x }
+            if mag_y <= f.inf && !fp_snan(f, x) { return y }
+        }
+        return fp_propagate(mut cpu, f, x, y, 0)
+    }
+    if op >= 4 {
+        if (mag_x | mag_y) == 0 { return if (op & 1) != 0 { x | y } else { x & y } }
+        return if fp_greater(f, x, y) == ((op & 1) == 0) { x } else { y }
+    }
+    let mode = fp_mode(cpu)
+    if op >= 2 {
+        if op == 3 { y ^= f.sign }
+        if mag_x == f.inf {
+            if mag_y == f.inf && x != y { return fp_invalid(mut cpu, f) }
+            return x
+        }
+        if mag_y == f.inf { return y }
+        return fp_pack(mut cpu, f, fp_sum(fp_finite(f, x), fp_finite(f, y), mode), mode)
+    }
+    let sign = (x ^ y) & f.sign
+    if op == 0 {
+        if mag_x == f.inf || mag_y == f.inf {
+            if mag_x == 0 || mag_y == 0 { return fp_invalid(mut cpu, f) }
+            return sign | f.inf
+        }
+        return fp_pack(mut cpu, f, fp_product(fp_finite(f, x), fp_finite(f, y)), mode)
+    }
+    if (mag_x == f.inf && mag_y == f.inf) || (mag_x == 0 && mag_y == 0) { return fp_invalid(mut cpu, f) }
+    if mag_x == f.inf { return sign | f.inf }
+    if mag_y == f.inf || mag_x == 0 { return sign }
+    if mag_y == 0 {
+        cpu.fpsr |= 2
+        return sign | f.inf
+    }
+    fp_pack(mut cpu, f, fp_quotient(fp_finite(f, x), fp_finite(f, y)), mode)
+}
+
+priv fn fp_fma_scaled(mut cpu: Cpu, wide: bool, addend: u64, x: u64, y: u64, adjust: i32) -> u64 {
+    let f = fp_fmt(wide)
+    let a = fp_clean(mut cpu, f, addend)
+    let b = fp_clean(mut cpu, f, x)
+    let d = fp_clean(mut cpu, f, y)
+    let mask = f.sign - 1
+    let bad = ((b & mask) == f.inf && (d & mask) == 0) || ((d & mask) == f.inf && (b & mask) == 0)
+    if bad && !fp_snan(f, a) { return fp_invalid(mut cpu, f) }
+    if fp_nan(f, a) || fp_nan(f, b) || fp_nan(f, d) { return fp_propagate(mut cpu, f, a, b, d) }
+    if (b & mask) == f.inf || (d & mask) == f.inf {
+        let product = f.inf | ((b ^ d) & f.sign)
+        if (a & mask) == f.inf && a != product { return fp_invalid(mut cpu, f) }
+        return product
+    }
+    if (a & mask) == f.inf { return a }
+    let product = fp_product(fp_finite(f, b), fp_finite(f, d))
+    let mode = fp_mode(cpu)
+    let result = fp_sum(fp_finite(f, a), product, mode)
+    result.exp += adjust
+    fp_pack(mut cpu, f, result, mode)
+}
+
+priv fn fp_fma(mut cpu: Cpu, wide: bool, addend: u64, x: u64, y: u64) -> u64 {
+    fp_fma_scaled(mut cpu, wide, addend, x, y, 0)
+}
+
+priv fn fp_sqrt(mut cpu: Cpu, wide: bool, a: u64) -> u64 {
+    let f = fp_fmt(wide)
+    let x = fp_clean(mut cpu, f, a)
+    if fp_nan(f, x) { return fp_propagate(mut cpu, f, x, 0, 0) }
+    if (x & (f.sign - 1)) == 0 || x == f.inf { return x }
+    if x >= f.sign { return fp_invalid(mut cpu, f) }
+    // Binary digit search against the exact scaled radicand.
+    let v = fp_finite(f, x)
+    let shift = 61 + (v.exp & 1).to_u64()
+    let hi = v.hi >> (64 - shift)
+    let lo = v.hi << shift
+    let q: u64 = 0
+    for i in 0..62 {
+        let draft = q | (1 << (61 - i))
+        let p = draft.mul_wide(draft)
+        if p.hi < hi || (p.hi == hi && p.lo <= lo) { q = draft }
+    }
+    let p = q.mul_wide(q)
+    if p.hi != hi || p.lo != lo { q |= 1 }
+    let mode = fp_mode(cpu)
+    fp_pack(mut cpu, f, FpValue { neg: false, exp: v.exp >> 1, hi: q }, mode)
+}
+
+priv fn fp_convert(mut cpu: Cpu, src: u32, dst: u32, a: u64) -> u64 {
+    let f = fp_type(src)
+    let out = fp_type(dst)
+    let x = fp_clean(mut cpu, f, a)
+    let alt = (cpu.fpcr & 0x4000000) != 0
+    let sign: u64 = if x >= f.sign { out.sign } else { 0 }
+    let mag = x & (f.sign - 1)
+    if mag >= f.inf && !(src == 3 && alt) {
+        if dst == 3 && alt {
+            cpu.fpsr |= 1
+            return if mag == f.inf { sign | (out.sign - 1) } else { sign }
+        }
+        if mag == f.inf { return sign | out.inf }
+        if fp_snan(f, x) { cpu.fpsr |= 1 }
+        if (cpu.fpcr & 0x2000000) != 0 { return out.inf | out.quiet }
+        let payload = (mag - f.inf) << (64 - f.frac)
+        return sign | out.inf | out.quiet | (payload >> (64 - out.frac))
+    }
+    let mode = fp_mode(cpu)
+    fp_pack(mut cpu, out, fp_finite(f, x), mode)
+}
+
+@derive(Copy)
+priv struct FpInteger { priv magnitude: u64, priv inexact: bool }
+
+// Precondition: exp <= 63. Operands originate in S or D so the low limb is zero.
+priv fn fp_rounded(v: FpValue, mode: u32) -> FpInteger {
+    if v.exp >= 61 { return FpInteger { magnitude: v.hi << (v.exp - 61).to_u64(), inexact: false } }
+    let shift = (61 - std.num.max(v.exp, -2)).to_u64()
+    let integer = v.hi >> shift
+    let rem = v.hi & ((1 << shift) - 1)
+    if fp_increment(integer, rem, 1 << (shift - 1), v.neg, mode) { integer += 1 }
+    FpInteger { magnitude: integer, inexact: rem != 0 }
+}
+
+priv fn fp_round(mut cpu: Cpu, wide: bool, a: u64, mode: u32, exact: bool) -> u64 {
+    let f = fp_fmt(wide)
+    let x = fp_clean(mut cpu, f, a)
+    if fp_nan(f, x) { return fp_propagate(mut cpu, f, x, 0, 0) }
+    let v = fp_finite(f, x)
+    if v.exp >= f.frac.to_i32() { return x }
+    let rounded = fp_rounded(v, mode)
+    if rounded.inexact && exact { cpu.fpsr |= 16 }
+    let value = fp_normal(FpValue { neg: v.neg, exp: 61, hi: rounded.magnitude })
+    fp_pack(mut cpu, f, value, mode)
+}
+
+priv fn fp_to_int(mut cpu: Cpu, wide: bool, a: u64, bits: u64, scale: u64, unsigned: bool, mode: u32) -> u64 {
+    let f = fp_fmt(wide)
+    let x = fp_clean(mut cpu, f, a)
+    let v = fp_finite(f, x)
+    v.exp += scale.to_i32()
+    let mask = std.u64.MAX >> (64 - bits)
+    let limit = mask
+    if !unsigned { limit = if v.neg { (mask >> 1) + 1 } else { mask >> 1 } }
+    else if v.neg { limit = 0 }
+    if fp_nan(f, x) {
+        cpu.fpsr |= 1
+        return 0
+    }
+    if v.exp > 63 {
+        cpu.fpsr |= 1
+        return limit
+    }
+    let integer = fp_rounded(v, mode)
+    if integer.magnitude > limit {
+        cpu.fpsr |= 1
+        return limit
+    }
+    if integer.inexact { cpu.fpsr |= 16 }
+    if v.neg { (0u64).wrapping_sub(integer.magnitude) & mask } else { integer.magnitude }
+}
+
+priv fn fp_from_int(mut cpu: Cpu, wide: bool, a: u64, bits: u64, scale: u64, unsigned: bool) -> u64 {
+    let mask = std.u64.MAX >> (64 - bits)
+    let x = a & mask
+    let neg = !unsigned && x > (mask >> 1)
+    let mag = if neg { (0u64).wrapping_sub(x) & mask } else { x }
+    let v = fp_normal(FpValue { neg, hi: mag, exp: 61 - scale.to_i32() })
+    let mode = fp_mode(cpu)
+    fp_pack(mut cpu, fp_fmt(wide), v, mode)
+}

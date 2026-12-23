@@ -1,0 +1,153 @@
+namespace arm64
+
+// Decode before permission checks. Each element transfers between one
+// register and 1, 2, 4, 8 or 16 bytes. Width zero denotes a prefetch hint.
+@derive(Copy)
+priv struct TransferPlan {
+    priv address: u64,
+    priv width: u64,
+    priv vector: bool,
+    priv load: bool,
+    priv pair: bool = false,
+    priv sign: bool = false,
+    priv narrow: bool = false,
+    priv update: Option<u64> = .None,
+}
+
+priv fn transfer_plan(cpu: Cpu, word: u32) -> Option<TransferPlan> {
+    let vector = (word & 0x04000000) != 0
+    if vector && !cpu.extended { return .None }
+    let size = (word >> 30).to_u64()
+    if (word & 0x3b000000) == 0x18000000 {
+        // Literal displacements count words even when loading D or Q.
+        if vector && size == 3 { return .None }
+        let disp = ((word << 8).to_i32() >> 13).to_i64() * 4
+        let width: u64 = if vector { 4 << size } else if size == 3 { 0 } else if size == 1 { 8 } else { 4 }
+        return .Some(TransferPlan {
+            address: cpu.pc.wrapping_add(disp.to_u64()), width, vector, load: true,
+            sign: !vector && size == 2,
+        })
+    }
+
+    let rn = ((word >> 5) & 31).to_u64()
+    let source = if rn == 31 { cpu.sp } else { cpu.x[rn] }
+    let plan = TransferPlan {
+        address: source, width: 1 << size, vector, load: (word & 0x00400000) != 0,
+    }
+    let post = false
+    let writeback = false
+    let offset: u64 = 0
+
+    if (word & 0x3a000000) == 0x28000000 {
+        // STNP/LDNP, post-index, signed offset and pre-index.
+        if size == 3 { return .None }
+        let mode = (word >> 23) & 3
+        plan.pair = true
+        plan.sign = !vector && size == 1
+        if plan.sign && (!plan.load || mode == 0) { return .None }
+        plan.width = if vector { 4 << size } else if size == 2 { 8 } else { 4 }
+        let imm7 = ((word << 10).to_i32() >> 25).to_i64()
+        offset = (imm7 * plan.width.to_i64()).to_u64()
+        post = mode == 1
+        writeback = (mode & 1) != 0
+    } else if (word & 0x3a000000) == 0x38000000 {
+        let op = (word >> 22) & 3
+        let scaled = (word & 0x01000000) != 0
+        let indexed = !scaled && (word & 0x00200000) != 0
+        let mode = (word >> 10) & 3
+        if vector {
+            if !scaled && !indexed && mode == 2 { return .None }
+            if op >= 2 {
+                if size != 0 { return .None }
+                plan.width = 16
+            }
+        } else if op >= 2 {
+            if op == 3 && size >= 2 { return .None }
+            if size == 3 {
+                // PRFM and PRFUM accept offsets but never perform a transfer.
+                if !scaled && !indexed && mode != 0 { return .None }
+                plan.width = 0
+            }
+            plan.load = true
+            plan.sign = true
+            plan.narrow = op == 3
+        }
+        if scaled {
+            offset = ((word >> 10) & 4095).to_u64() * plan.width
+        } else if indexed {
+            // The four allowed extensions are UXTW, LSL, SXTW and SXTX.
+            if mode != 2 || (word & 0x4000) == 0 { return .None }
+            offset = read_zr(cpu, ((word >> 16) & 31).to_u64())
+            if (word & 0x2000) == 0 {
+                offset = if (word & 0x8000) == 0 { offset & 0xffffffff } else { offset.to_i32().to_u64() }
+            }
+            if (word & 0x1000) != 0 { offset <<= if plan.width == 16 { 4 } else { size } }
+        } else {
+            // Unprivileged transfers use the same permissions at EL0.
+            offset = ((word << 11).to_i32() >> 23).to_u64()
+            post = mode == 1
+            writeback = (mode & 1) != 0
+        }
+    } else {
+        return .None
+    }
+
+    let adjusted = source.wrapping_add(offset)
+    if !post { plan.address = adjusted }
+    if writeback { plan.update = .Some(adjusted) }
+    .Some(plan)
+}
+
+priv fn transfer_element(mut cpu: Cpu, mut data: [u8], offset: u64, reg: u64, plan: TransferPlan) {
+    let low_width: u64 = if plan.width == 16 { 8 } else { plan.width }
+    if !plan.load {
+        let low = if plan.vector { cpu.v[2 * reg] } else { read_zr(cpu, reg) }
+        write_le(mut data, offset, low_width, low)
+        if plan.width == 16 { write_le(mut data, offset + 8, 8, cpu.v[2 * reg + 1]) }
+    } else if plan.vector {
+        cpu.v[2 * reg] = read_le(data, offset, low_width)
+        cpu.v[2 * reg + 1] = if plan.width == 16 { read_le(data, offset + 8, 8) } else { 0 }
+    } else if reg != 31 {
+        let value = read_le(data, offset, low_width)
+        if plan.sign {
+            let shift = 64 - plan.width * 8
+            value = ((value << shift).to_i64() >> shift.to_i64()).to_u64()
+            if plan.narrow { value &= 0xffffffff }
+        }
+        cpu.x[reg] = value
+    }
+}
+
+priv fn transfer_base(mut cpu: Cpu, word: u32, update: Option<u64>) {
+    if update is .Some(value) {
+        let rn = ((word >> 5) & 31).to_u64()
+        if rn == 31 { cpu.sp = value } else { cpu.x[rn] = value }
+    }
+}
+
+priv fn transfer(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32) -> Tick {
+    let .Some(plan) = transfer_plan(cpu, word) else { return .Unsupported { word } }
+    if plan.width != 0 {
+        let access: Access = if plan.load { .Load } else { .Store }
+        let address = untag(plan.address, cpu.data_tbi)
+        if validate_data(cpu, perms, base, address, plan.width, access) is .Some(fault) {
+            return .Faulted { fault }
+        }
+        let second = untag(plan.address.wrapping_add(plan.width), cpu.data_tbi)
+        if plan.pair {
+            if validate_data(cpu, perms, base, second, plan.width, access) is .Some(fault) {
+                return .Faulted { fault }
+            }
+        }
+        // Every byte is accessible. For overlapping registers, follow kwemu's
+        // order: stores read the old base, loads override the writeback.
+        if plan.load { transfer_base(mut cpu, word, plan.update) }
+        transfer_element(mut cpu, mut data, address - base, (word & 31).to_u64(), plan)
+        if plan.pair {
+            transfer_element(mut cpu, mut data, second - base, ((word >> 10) & 31).to_u64(), plan)
+        }
+        if !plan.load { transfer_base(mut cpu, word, plan.update) }
+    }
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}

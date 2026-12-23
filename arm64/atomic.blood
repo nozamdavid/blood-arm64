@@ -1,0 +1,158 @@
+namespace arm64
+
+/// Drop a local exclusive reservation, e.g. on CLREX or a host context switch.
+/// Hosts replacing a mapping should also call this before reusing the CPU.
+pub fn Cpu.clear_exclusive(mut cpu: Cpu) {
+    cpu.exclusive_size = 0
+    cpu.exclusive_address = 0
+    cpu.exclusive_low = 0
+    cpu.exclusive_high = 0
+}
+
+@derive(Copy, Eq)
+priv enum AtomicKind { Acquire, Release, Reserve, Conditional, Compare, Modify }
+
+@derive(Copy)
+priv struct Atomic {
+    priv kind: AtomicKind,
+    priv lane: u64,
+    priv pair: bool = false,
+    priv rs: u64,
+    priv rt: u64,
+    priv rt2: u64,
+}
+
+priv fn decode_atomic(word: u32, lse: bool) -> Option<Atomic> {
+    let a = Atomic {
+        kind: .Modify, lane: 1 << (word >> 30).to_u64(),
+        rs: ((word >> 16) & 31).to_u64(), rt: (word & 31).to_u64(),
+        rt2: ((word >> 10) & 31).to_u64(),
+    }
+    if (word & 0x3f200c00) == 0x38200000 {
+        if !lse || ((word >> 12) & 15) > 8 { return .None }
+        return .Some(a)
+    }
+    if (word & 0x3f000000) != 0x08000000 { return .None }
+    let ordered = (word & 0x00800000) != 0
+    let load = (word & 0x00400000) != 0
+    let pair_bit = (word & 0x00200000) != 0
+    if pair_bit && (ordered || a.lane < 4) {
+        if !lse || a.rt2 != 31 { return .None }
+        a.kind = .Compare
+        if !ordered {
+            // CASP uses consecutive even/odd register pairs, with implicit Rt2.
+            if ((a.rs | a.rt) & 1) != 0 { return .None }
+            a.pair = true
+            a.lane *= 4
+            a.rt2 = a.rt + 1
+        }
+        return .Some(a)
+    }
+    if !pair_bit && a.rt2 != 31 { return .None }
+    if (load || ordered) && a.rs != 31 { return .None }
+    if ordered {
+        if (word & 0x8000) == 0 { return .None } // LDLAR/STLLR
+        a.kind = if load { .Acquire } else { .Release }
+    } else {
+        a.kind = if load { .Reserve } else { .Conditional }
+        a.pair = pair_bit
+    }
+    .Some(a)
+}
+
+// Flip just the sign bit to compare signed lane values with unsigned ordering.
+priv fn modify_lane(op: u32, old: u64, arg: u64, mask: u64) -> u64 {
+    let sign = mask ^ (mask >> 1)
+    match op {
+        0 => old.wrapping_add(arg) & mask,
+        1 => old & (mask ^ arg),
+        2 => old ^ arg,
+        3 => old | arg,
+        4 => if (old ^ sign) > (arg ^ sign) { old } else { arg },
+        5 => if (old ^ sign) < (arg ^ sign) { old } else { arg },
+        6 => if old > arg { old } else { arg },
+        7 => if old < arg { old } else { arg },
+        _ => arg, // SWP, the only other accepted opcode
+    }
+}
+
+// One CPU owns this byte image for the entire tick. No aliases or concurrent
+// writers are allowed. The acquire/release variants share sequential semantics.
+priv fn atomic_transfer(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32) -> Tick {
+    if !cpu.extended { return .Unsupported { word } }
+    // The later kwemu profile implements RCpc as an ordinary acquire
+    // load even when the optional LSE read-modify-write family is off.
+    let encoding = if cpu.ldapr && (word & 0x3ffffc00) == 0x38bfc000 {
+        (word & 0xc00003ff) | 0x08dffc00
+    } else { word }
+    let .Some(a) = decode_atomic(encoding, (cpu.isa & 32) != 0) else {
+        return .Unsupported { word }
+    }
+    let rn = ((word >> 5) & 31).to_u64()
+    let address = untag(if rn == 31 { cpu.sp } else { cpu.x[rn] }, cpu.data_tbi)
+    let width = if a.pair { 2 * a.lane } else { a.lane }
+    let load = a.kind == .Acquire || a.kind == .Reserve
+    let access: Access = if load { .Load } else { .Store }
+    // A failed monitor check performs no translation. Alignment takes
+    // precedence even on that path. A fault preserves the reservation.
+    if a.kind == .Conditional && address % width == 0 &&
+        (cpu.exclusive_size != width || cpu.exclusive_address != address) {
+        cpu.clear_exclusive()
+        if a.rs != 31 { cpu.x[a.rs] = 1 }
+        cpu.pc = cpu.pc.wrapping_add(4)
+        return .Advanced
+    }
+    if validate(perms, base, address, width, access) is .Some(fault) {
+        return .Faulted { fault }
+    }
+    let rmw = a.kind == .Compare || a.kind == .Modify
+    // Unlike kwemu's page tables, our byte masks can grant W without R.
+    if rmw {
+        if validate(perms, base, address, width, .Load) is .Some(fault) {
+            return .Faulted { fault }
+        }
+    }
+
+    let offset = address - base
+    let mask = std.u64.MAX >> (64 - 8 * a.lane)
+    let low: u64 = 0
+    let high: u64 = 0
+    if load || rmw {
+        low = read_le(data, offset, a.lane)
+        if a.pair { high = read_le(data, offset + a.lane, a.lane) }
+    }
+    if a.kind == .Reserve {
+        cpu.exclusive_address = address
+        cpu.exclusive_size = width
+        cpu.exclusive_low = if width == 8 && a.pair { low | (high << 32) } else { low }
+        cpu.exclusive_high = high
+    }
+
+    // Consume every source before any destination register is changed.
+    if a.kind == .Modify {
+        let arg = read_zr(cpu, a.rs) & mask
+        write_le(mut data, offset, a.lane, modify_lane((word >> 12) & 15, low, arg, mask))
+    } else if !load {
+        let commit = true
+        if a.kind == .Compare {
+            commit = low == (read_zr(cpu, a.rs) & mask)
+            if a.pair { commit = commit && high == (read_zr(cpu, a.rs + 1) & mask) }
+        }
+        if commit {
+            write_le(mut data, offset, a.lane, read_zr(cpu, a.rt))
+            if a.pair { write_le(mut data, offset + a.lane, a.lane, read_zr(cpu, a.rt2)) }
+        }
+    }
+    if a.kind == .Conditional {
+        cpu.clear_exclusive()
+        if a.rs != 31 { cpu.x[a.rs] = 0 }
+    } else if a.kind == .Compare {
+        if a.rs != 31 { cpu.x[a.rs] = low }
+        if a.pair && a.rs + 1 != 31 { cpu.x[a.rs + 1] = high }
+    } else if load || a.kind == .Modify {
+        if a.rt != 31 { cpu.x[a.rt] = low }
+        if a.pair && a.rt2 != 31 { cpu.x[a.rt2] = high }
+    }
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}

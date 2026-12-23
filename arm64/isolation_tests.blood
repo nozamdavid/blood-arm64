@@ -1,0 +1,117 @@
+namespace arm64.tests
+
+// In a 16-byte mapping, vary one denied byte (16 means none), operation,
+// access size and start address. Include writes overlapping the instruction.
+@derive(Copy, Eq, Hash)
+priv struct Probe {
+    priv address: u64,
+    priv denied: u64,
+    priv size: u64,
+    priv store: bool,
+}
+
+@derive(Eq, Hash)
+priv struct Transfer {
+    priv probe: Option<Probe> = .None,
+    priv cpu: arm64.Cpu = arm64.Cpu {},
+    priv bytes: [u8; 16] = [0; 16],
+    priv status: arm64.Tick = .InvalidMap,
+}
+
+priv fn fixture(p: Probe) -> Transfer {
+    let t = Transfer { probe: .Some(p) }
+    t.cpu.pc = 256
+    t.cpu.nzcv = 0xb0000000
+    t.cpu.x[0] = p.address
+    t.cpu.x[1] = 0x1122334455667788
+    for i in 4..16 { t.bytes[i] = (128 + i).to_u8() }
+    // str{b,h} / ldr{b,h} or W/X, Rt=1, Rn=0, imm12=0
+    t.bytes[0] = 1
+    t.bytes[2] = if p.store { 0 } else { 0x40 }
+    t.bytes[3] = (0x39 + 64 * p.size).to_u8()
+    t
+}
+
+priv fn expected(p: Probe) -> Transfer {
+    let t = fixture(p)
+    let widths: [u64; 4] = [1, 2, 4, 8]
+    let width = widths[p.size]
+    let end = p.address + width
+    let access: arm64.Access = if p.store { .Store } else { .Load }
+    let fault = arm64.Fault { access, address: p.address, width, kind: .Alignment }
+    if p.address % width != 0 {
+        t.status = .Faulted { fault }
+    } else if p.address < 256 || end > 272 {
+        fault.kind = .Bounds
+        t.status = .Faulted { fault }
+    } else if p.address <= 256 + p.denied && 256 + p.denied < end {
+        fault.kind = .Permission
+        t.status = .Faulted { fault }
+    } else {
+        t.status = .Advanced
+        t.cpu.pc = 260
+        let start = p.address - 256
+        if p.store {
+            let bytes: [u8; 8] = [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
+            for i in 0..width { t.bytes[start + i] = bytes[i] }
+        } else {
+            let value: u64 = 0
+            for i in 0..width {
+                value = value * 256 + t.bytes[start + width - 1 - i].to_u64()
+            }
+            t.cpu.x[1] = value
+        }
+    }
+    t
+}
+
+@derive(Copy)
+priv struct Isolation {}
+
+impl verify.Named<Probe> for Isolation {
+    fn action_name(_m: Self, p: Probe) -> str { "transfer at ${p.address}" }
+}
+
+impl verify.Model<Transfer, Probe> for Isolation {
+    fn init(_m: Self, mut out: Vec<Transfer>) { out.push(Transfer {}) }
+
+    fn actions(_m: Self, t: Transfer, mut out: Vec<Probe>) {
+        if t.probe is .Some(_) { return }
+        for address in 254..274 {
+            for denied in 0..17 {
+                for size in 0..4 {
+                    out.push(Probe { address, denied, size, store: false })
+                    out.push(Probe { address, denied, size, store: true })
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, _t: Transfer, p: Probe) -> Option<Transfer> {
+        let t = fixture(p)
+        let perms: [u8; 16] = [7; 16]
+        if p.denied < 16 { perms[p.denied] = if p.store { 5 } else { 6 } }
+        t.status = arm64.tick(mut t.cpu, mut t.bytes, perms, 256)
+        .Some(move t)
+    }
+
+    fn check(_m: Self, t: Transfer, mut broken: Vec<verify.FailureId>) {
+        let .Some(p) = t.probe else { return }
+        if t != expected(p) {
+            broken.push(verify.FailureId.invariant("isolation",
+                .Custom("addr=${p.address} size=${p.size} store=${p.store} denied=${p.denied}")))
+        }
+    }
+}
+
+test "all modeled memory transfers are isolated and faults are atomic" {
+    let result = verify.spec<Isolation, Transfer, Probe>(Isolation {}).try_explore(.{ name: "isolation" })
+    result.verdict.assert_proved()
+    if result.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert edges == 2720
+        assert states == 2721
+        assert depth == 1
+    } else {
+        assert false
+    }
+}

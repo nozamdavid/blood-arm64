@@ -1,0 +1,47 @@
+namespace linuxcpu
+
+extern service Ram {
+    fn read32(address: u32) -> u32 = "ram_read32";
+    fn write32(address: u32, value: u32) = "ram_write32";
+    fn read8(address: u32) -> u32 = "ram_read8";
+    fn write8(address: u32, value: u32) = "ram_write8";
+}
+
+priv fn read64(p: u32) -> u64 needs { Ram } {
+    Ram.read32(p).to_u64() | (Ram.read32(p + 4).to_u64() << 32)
+}
+
+priv fn write64(p: u32, value: u64) needs { Ram } {
+    Ram.write32(p, value.to_u32())
+    Ram.write32(p + 4, (value >> 32).to_u32())
+}
+
+// ABI 7 kw_regs, byte offsets in the kernel RAM.
+// Each entry is a trap return, so start with an empty exclusive monitor.
+priv fn load_regs(p: u32) -> arm64.Cpu needs { Ram } {
+    let c = arm64.Cpu.el0()
+    c.isa = 0x3ff
+    c.instruction_tbi = true
+    c.ldapr = true
+    for i in 0..31 { c.x[i] = read64(p + i.to_u32() * 8) }
+    c.sp = read64(p + 248)
+    c.pc = read64(p + 256)
+    if (c.pc & 0x0080000000000000) == 0 { c.pc &= 0x00ffffffffffffff }
+    c.nzcv = Ram.read32(p + 264)
+    c.fpcr = Ram.read32(p + 268)
+    c.fpsr = Ram.read32(p + 272)
+    c.tpidr = read64(p + 280)
+    for i in 0..64 { c.v[i] = read64(p + 288 + i.to_u32() * 8) }
+    c
+}
+
+priv fn save_regs(p: u32, c: arm64.Cpu) needs { Ram } {
+    for i in 0..31 { write64(p + i.to_u32() * 8, c.x[i]) }
+    write64(p + 248, c.sp)
+    write64(p + 256, c.pc)
+    Ram.write32(p + 264, c.nzcv)
+    Ram.write32(p + 268, c.fpcr)
+    Ram.write32(p + 272, c.fpsr)
+    write64(p + 280, c.tpidr)
+    for i in 0..64 { write64(p + 288 + i.to_u32() * 8, c.v[i]) }
+}

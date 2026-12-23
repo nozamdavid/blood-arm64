@@ -1,0 +1,80 @@
+namespace arm64
+
+// Use only for operands where register 31 denotes a zero register.
+priv fn read_zr(cpu: Cpu, reg: u64) -> u64 {
+    if reg == 31 { 0 } else { cpu.x[reg] }
+}
+
+priv fn shift_operand(value: u64, wide: bool, kind: u32, amount: u32) -> u64 {
+    // The caller has already checked the count and truncated the source.
+    match kind {
+        0 => value << amount,
+        1 => value >> amount,
+        2 => if wide {
+            (value.to_i64() >> amount.to_i64()).to_u64()
+        } else {
+            (value.to_i32() >> amount.to_i32()).to_u64()
+        },
+        _ => if wide {
+            value.rotate_right(amount.to_u64())
+        } else {
+            value.to_u32().rotate_right(amount).to_u64()
+        },
+    }
+}
+
+priv fn nz_bits(value: u64, sign: u64) -> u32 {
+    if value == 0 { return 0x40000000 }
+    if (value & sign) != 0 { 0x80000000 } else { 0 }
+}
+
+// Truncated operands. SUB uses a + (~b) + 1 and SBC takes C instead.
+priv fn add_with_carry(mut cpu: Cpu, word: u32, a: u64, b: u64, mask: u64, carry: u64) -> u64 {
+    let rhs = if (word & 0x40000000) != 0 { b ^ mask } else { b }
+    let partial = a.wrapping_add(rhs) & mask
+    let result = partial.wrapping_add(carry) & mask
+    if (word & 0x20000000) != 0 {
+        let sign = mask ^ (mask >> 1)
+        cpu.nzcv = nz_bits(result, sign)
+        if partial < a || result < partial { cpu.nzcv |= 0x20000000 }
+        if ((a ^ result) & (rhs ^ result) & sign) != 0 { cpu.nzcv |= 0x10000000 }
+    }
+    result
+}
+
+priv fn add_sub(mut cpu: Cpu, word: u32, a: u64, b: u64, mask: u64) -> u64 {
+    add_with_carry(mut cpu, word, a, b, mask, ((word >> 30) & 1).to_u64())
+}
+
+priv fn logical(mut cpu: Cpu, word: u32, a: u64, b: u64, mask: u64) -> u64 {
+    let op = (word >> 29) & 3
+    let result = match op {
+        1 => a | b,
+        2 => a ^ b,
+        _ => a & b,
+    }
+    if op == 3 { cpu.nzcv = nz_bits(result, mask ^ (mask >> 1)) }
+    result
+}
+
+priv fn finish_integer(mut cpu: Cpu, rd: u64, result: u64, write_sp: bool) -> Outcome {
+    if rd != 31 {
+        cpu.x[rd] = result
+    } else if write_sp {
+        cpu.sp = result
+    }
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}
+
+priv fn integer(mut cpu: Cpu, word: u32) -> Outcome {
+    let mask: u64 = if (word >> 31) != 0 { std.u64.MAX } else { 0xffffffff }
+    let rn = ((word >> 5) & 31).to_u64()
+    let rd = (word & 31).to_u64()
+    match (word >> 25) & 15 {
+        8 | 9 => dp_immediate(mut cpu, word, rn, rd, mask),
+        5 => dp_shift_extend(mut cpu, word, rn, rd, mask),
+        13 => dp_register(mut cpu, word, rn, rd, mask),
+        _ => .Unsupported,
+    }
+}

@@ -1,0 +1,111 @@
+namespace linuxcpu
+
+priv const BUDGET: u32 = 0
+priv const SYSCALL: u32 = 1
+priv const FAULT: u32 = 2
+priv const ILLEGAL: u32 = 3
+priv const BREAKPOINT: u32 = 4
+priv const MISALIGNED: u32 = 5
+priv const INTERRUPT: u32 = 6
+
+@derive(Copy)
+priv struct Event {
+    priv kind: u32,
+    priv access: u32 = 0,
+    priv address: u64 = 0,
+    priv instruction: u64 = 0,
+}
+
+priv fn fault(address: u64, access: u32) -> Event { Event { kind: FAULT, access, address } }
+
+// A 64-byte transfer can touch at most two pages. Preflight both before
+// touching guest data. The kernel may map them to unrelated physical frames.
+priv fn memory(mut c: arm64.Cpu, mut mmu: Mmu, word: u32, request: arm64.Fault) -> Option<Event> needs { Ram } {
+    let va = request.address
+    let store = request.access == .Store
+    let access = if store { STORE } else { LOAD }
+    // Ordinary pairs report the first element. Atomic and vector structure
+    // faults already describe their entire span.
+    let pair = (word & 0x3a000000) == 0x28000000
+    let n = if pair { request.width * 2 } else { request.width }
+    let .Some(first) = translate(mut mmu, va, access) else { return .Some(fault(va, access)) }
+    let split = 4096 - (va & 4095)
+    let second: u32 = 0
+    if n > split {
+        let .Some(next) = translate(mut mmu, va + split, access) else {
+            return .Some(fault(va + split, access))
+        }
+        second = next
+    }
+    let bytes: [u8; 64] = [0; 64]
+    let perms: [u8; 64] = [0; 64]
+    for i in 0..n {
+        let p = if i < split { first + i.to_u32() } else { second + (i - split).to_u32() }
+        bytes[i] = Ram.read8(p).to_u8()
+        perms[i] = 3
+    }
+    let original = bytes
+    let result = arm64.execute_word(mut c, word, mut bytes, perms, va)
+    if result != .Advanced { return .Some(fault(va, access)) }
+    if store {
+        for i in 0..n {
+            if bytes[i] != original[i] {
+                let p = if i < split { first + i.to_u32() } else { second + (i - split).to_u32() }
+                Ram.write8(p, bytes[i].to_u32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn run(mut c: arm64.Cpu, mut mmu: Mmu, irq: u32, mut left: u64) -> Event needs { Ram } {
+    let empty: [u8; 0] = []
+    let poll: u32 = 0
+    while true {
+        if poll == 0 && irq != 0 && Ram.read32(irq) != 0 { return Event { kind: INTERRUPT } }
+        if left == 0 { return Event { kind: BUDGET } }
+        let pc = c.pc
+        if (pc & 3) != 0 { return Event { kind: MISALIGNED, address: pc } }
+        let .Some(p) = translate(mut mmu, pc, FETCH) else { return fault(pc, FETCH) }
+        let word = Ram.read32(p)
+        // The empty data window executes register instructions directly.
+        // On bounds failure the CPU is unchanged and supplies the address.
+        match arm64.execute_word(mut c, word, mut empty, [], 0) {
+            .Advanced => (),
+            .Syscall { .. } => {
+                left -= 1
+                return Event { kind: SYSCALL }
+            },
+            .Breakpoint { .. } => return Event { kind: BREAKPOINT, address: pc, instruction: word.to_u64() },
+            .Unsupported { .. } | .InvalidMap => return Event { kind: ILLEGAL, address: pc, instruction: word.to_u64() },
+            .Faulted { fault: request } => {
+                if request.kind == .Alignment { return Event { kind: MISALIGNED, address: request.address } }
+                if memory(mut c, mut mmu, word, request) is .Some(stop) { return stop }
+            },
+        }
+        left -= 1
+        poll = if (word & 0x1c000000) == 0x14000000 { 0 } else { (poll + 1) & 63 }
+    }
+    Event { kind: BUDGET }
+}
+
+@export("blood_run")
+pub fn blood_run(cpu: u32, regs: u32, size: u32) -> u32 needs { Ram } {
+    if size < 4096 || cpu > size - 72 || regs > size - 800 { return ILLEGAL }
+    let c = load_regs(regs)
+    let mmu = Mmu { base: read64(cpu), pgd: read64(cpu + 8), size: size.to_u64() }
+    let irq = read64(cpu + 16)
+    let left = read64(cpu + 24)
+    c.counter = read64(cpu + 32)
+    let ev = if irq > mmu.size - 4 { Event { kind: ILLEGAL } } else {
+        run(mut c, mut mmu, irq.to_u32(), mut left)
+    }
+    save_regs(regs, c)
+    write64(cpu + 24, left)
+    write64(cpu + 32, c.counter)
+    Ram.write32(cpu + 40, ev.kind)
+    Ram.write32(cpu + 44, ev.access)
+    write64(cpu + 48, ev.address)
+    write64(cpu + 56, ev.instruction)
+    ev.kind
+}

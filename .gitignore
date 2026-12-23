@@ -1,0 +1,5 @@
+.blood/
+.toolchain/
+build/
+.venv/
+__pycache__/

@@ -1,0 +1,19 @@
+namespace example
+
+pub fn main() -> u8 {
+    let cpu = arm64.Cpu { pc: 0x1000, sp: 0x8000 }
+    let program: [u32; 3] = [
+        0xd10043ff, // sub sp, sp, #16
+        0x910083e0, // add x0, sp, #32
+        0xf100401f, // cmp x0, #16
+    ]
+    for word in program {
+        if arm64.step(mut cpu, word) is .Unsupported { return 1 }
+    }
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("pc=${cpu.pc} sp=${cpu.sp} x0=${cpu.x[0]} nzcv=${cpu.nzcv}\n") catch {
+            std.sys.IoError { .. } => return 2,
+        }
+    }
+    0
+}

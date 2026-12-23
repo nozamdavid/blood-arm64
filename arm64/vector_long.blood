@@ -1,0 +1,219 @@
+namespace arm64
+
+// Delay all writes until the last source lane has been read. In particular,
+// indexed multiplies may broadcast a lane of the destination itself.
+priv fn vl_commit(r: IntVector, mut cpu: Cpu, d: u64, upper: bool) -> Outcome {
+    if upper {
+        cpu.v[2 * d + 1] = r.halves[0]
+    } else {
+        cpu.v[2 * d] = r.halves[0]
+        cpu.v[2 * d + 1] = r.halves[1]
+    }
+    if r.qc { cpu.fpsr |= 0x08000000 }
+    cpu.pc = cpu.pc.wrapping_add(4)
+    .Advanced
+}
+
+priv fn vector_long(mut cpu: Cpu, word: u32) -> Outcome {
+    let scalar = (word & 0x10000000) != 0
+    let q = (word & 0x40000000) != 0
+    if scalar && !q { return .Unsupported }
+    let u = (word & 0x20000000) != 0
+    // Remove the scalar marker to match vector and scalar encodings together.
+    if (word & 0x8f800400) == 0x0f000400 {
+        return vl_immediate(mut cpu, word, scalar, q, u)
+    }
+    let indexed = (word & 0x8f000400) == 0x0f000000
+    if !indexed && (word & 0x8f200c00) != 0x0e200000 { return .Unsupported }
+    let bits: u64 = 8 << ((word >> 22) & 3).to_u64()
+    let op = (word >> 12) & 15
+    let n = ((word >> 5) & 31).to_u64()
+    let d = (word & 31).to_u64()
+    let m = ((word >> 16) & 31).to_u64()
+    if indexed {
+        if op == 14 {
+            if scalar || bits != 32 || (cpu.isa & 0x200) == 0 { return .Unsupported }
+            return vl_commit(vi_dot(cpu, word, true), mut cpu, d, false)
+        }
+        if bits != 16 && bits != 32 { return .Unsupported }
+        let h = ((word >> 11) & 1).to_u64()
+        let lm = ((word >> 20) & 3).to_u64()
+        let index = if bits == 16 { 4 * h + lm } else { 2 * h + lm / 2 }
+        if bits == 16 { m &= 15 }
+        let broadcast = lane(cpu, m, bits, index)
+        // Indexed MUL/MLA/MLS and high-half doubling multiply have equal
+        // source and result widths. The others reuse the widening path.
+        if op == 0 || op == 4 || op == 8 || op == 12 || op == 13 {
+            if u != (op < 8) || (scalar && op < 12) { return .Unsupported }
+            let count: u64 = if scalar { 1 } else if q { 128 / bits } else { 64 / bits }
+            let r = IntVector {}
+            for i in 0..count {
+                let a = lane(cpu, n, bits, i)
+                let acc = lane(cpu, d, bits, i)
+                let v = match op {
+                    0 => acc.wrapping_add(a * broadcast),
+                    4 => acc.wrapping_sub(a * broadcast),
+                    8 => a * broadcast,
+                    _ => vi_dmulh(a, broadcast, bits, op == 13, mut r.qc),
+                }
+                vi_put(mut r, bits, i, v)
+            }
+            return vl_commit(r, mut cpu, d, false)
+        }
+        // Map by-element opcodes to the ordinary widening opcodes.
+        op = match op {
+            2 | 3 => op + 6,
+            6 | 7 => op + 4,
+            10 | 11 => op + 2,
+            _ => return .Unsupported,
+        }
+        return vl_widen(mut cpu, word, op, bits, .Some(broadcast))
+    }
+    if bits == 64 { return .Unsupported } // PMULL.P64 is handled by crypto.
+    if op == 4 || op == 6 {
+        if scalar { return .Unsupported }
+        let r = IntVector {}
+        for i in 0..(64 / bits) {
+            let a = lane(cpu, n, 2 * bits, i)
+            let b = lane(cpu, m, 2 * bits, i)
+            let v = if op == 4 { a.wrapping_add(b) } else { a.wrapping_sub(b) }
+            if u { v = v.wrapping_add(1 << (bits - 1)) }
+            vi_put(mut r, bits, i, v >> bits)
+        }
+        return vl_commit(r, mut cpu, d, q)
+    }
+    vl_widen(mut cpu, word, op, bits, .None)
+}
+
+// Signed saturating doubling multiply, with saturation before accumulation.
+// Only min * min overflows when doubled. Handle that case before multiplying
+// so even a 32-bit lane needs at most a signed 64-bit intermediate.
+priv fn vl_double(a: u64, b: u64, bits: u64, acc: u64, op: u32, mut qc: bool) -> u64 {
+    let sign: u64 = 1 << (2 * bits - 1)
+    let min: u64 = 1 << (bits - 1)
+    let product: u64 = 0
+    if a == min && b == min {
+        product = sign - 1
+        qc = true
+    } else {
+        product = (signed_lane(a, bits) * signed_lane(b, bits) * 2).to_u64()
+    }
+    if op == 13 { return product }
+    return vi_sat_add(acc, product & lane_mask(2 * bits), 2 * bits, true, true, op == 11, mut qc)
+}
+
+priv fn vl_widen(mut cpu: Cpu, word: u32, op: u32, bits: u64, broadcast: Option<u64>) -> Outcome {
+    let scalar = (word & 0x10000000) != 0
+    let u = (word & 0x20000000) != 0
+    let doubling = op == 9 || op == 11 || op == 13
+    if scalar && !doubling { return .Unsupported }
+    if doubling && (u || bits == 8) { return .Unsupported }
+    if (op == 14 && (u || bits != 8)) || op == 15 { return .Unsupported }
+    let n = ((word >> 5) & 31).to_u64()
+    let d = (word & 31).to_u64()
+    let m = ((word >> 16) & 31).to_u64()
+    let count: u64 = if scalar { 1 } else { 64 / bits }
+    let start: u64 = if !scalar && (word & 0x40000000) != 0 { count } else { 0 }
+    let r = IntVector {}
+    for i in 0..count {
+        let a = lane(cpu, n, bits, start + i)
+        let b = match broadcast {
+            .Some(value) => value,
+            .None => lane(cpu, m, bits, start + i),
+        }
+        let acc = lane(cpu, d, 2 * bits, i)
+        let x = if op == 1 || op == 3 { lane(cpu, n, 2 * bits, i) } else { vi_extend(a, bits, u).to_u64() }
+        let y = vi_extend(b, bits, u).to_u64()
+        let v = match op {
+            0 | 1 => x.wrapping_add(y),
+            2 | 3 => x.wrapping_sub(y),
+            5 | 7 => {
+                let diff = x.to_i64() - y.to_i64()
+                let distance = if diff < 0 { (-diff).to_u64() } else { diff.to_u64() }
+                if op == 5 { acc.wrapping_add(distance) } else { distance }
+            },
+            8 => acc.wrapping_add(x.wrapping_mul(y)),
+            10 => acc.wrapping_sub(x.wrapping_mul(y)),
+            12 => x.wrapping_mul(y),
+            14 => vi_binary(19, true, bits, a, b, 0, mut r.qc),
+            _ => vl_double(a, b, bits, acc, op, mut r.qc),
+        }
+        vi_put(mut r, 2 * bits, i, v)
+    }
+    vl_commit(r, mut cpu, d, false)
+}
+
+// SHRN/RSHRN use unsigned right shifts and truncate. The saturated forms
+// shift at source width, round if requested, then clamp to destination range.
+priv fn vl_narrow(a: u64, bits: u64, right: u64, op: u32, u: bool, mut qc: bool) -> u64 {
+    let unsigned_src = if op < 18 { !u } else { u }
+    let round: u32 = if (op & 1) != 0 { 2 } else { 0 }
+    let down = vi_register_shift(a, (-right.to_i64()).to_u64(), 2 * bits, unsigned_src, round, mut qc)
+    let narrow: u32 = if op < 18 { 18 } else { 20 }
+    vi_narrow(narrow, u, bits, down, mut qc)
+}
+
+priv fn vl_shift(a: u64, d: u64, bits: u64, imm: u64, op: u32, u: bool, mut qc: bool) -> u64 {
+    let left = imm - bits
+    let right = bits - left
+    if op < 8 {
+        let round: u32 = if op >= 4 { 2 } else { 0 }
+        let down = vi_register_shift(a, (-right.to_i64()).to_u64(), bits, u, round, mut qc)
+        return if (op & 2) != 0 { d.wrapping_add(down) } else { down }
+    }
+    if op == 8 {
+        if right == bits { return d }
+        return (d & (std.u64.MAX << left)) | (a >> right)
+    }
+    if op == 10 {
+        let keep = if u { d & ((1 << left) - 1) } else { 0 }
+        return keep | (a << left)
+    }
+    if op == 12 && signed_lane(a, bits) < 0 {
+        qc = true
+        return 0
+    }
+    vi_register_shift(a, left, bits, u, 1, mut qc)
+}
+
+priv fn vl_immediate(mut cpu: Cpu, word: u32, scalar: bool, q: bool, u: bool) -> Outcome {
+    let imm = ((word >> 16) & 127).to_u64()
+    if imm < 8 { return .Unsupported }
+    let bits: u64 = 8
+    while bits * 2 <= imm { bits *= 2 }
+    let op = (word >> 11) & 31
+    let n = ((word >> 5) & 31).to_u64()
+    let d = (word & 31).to_u64()
+    let r = IntVector {}
+    if op <= 14 {
+        if (op & 1) != 0 || (!u && (op == 8 || op == 12)) { return .Unsupported }
+        if (scalar && op < 12 && bits != 64) || (!q && bits == 64) { return .Unsupported }
+        let count: u64 = if scalar { 1 } else if q { 128 / bits } else { 64 / bits }
+        for i in 0..count {
+            let a = lane(cpu, n, bits, i)
+            let acc = lane(cpu, d, bits, i)
+            let v = vl_shift(a, acc, bits, imm, op, u, mut r.qc)
+            vi_put(mut r, bits, i, v)
+        }
+    } else if op >= 16 && op <= 19 {
+        if bits == 64 || (scalar && op < 18 && !u) { return .Unsupported }
+        let count: u64 = if scalar { 1 } else { 64 / bits }
+        for i in 0..count {
+            let a = lane(cpu, n, 2 * bits, i)
+            let v = vl_narrow(a, bits, 2 * bits - imm, op, u, mut r.qc)
+            vi_put(mut r, bits, i, v)
+        }
+        return vl_commit(r, mut cpu, d, !scalar && q)
+    } else if op == 20 {
+        if scalar || bits == 64 { return .Unsupported }
+        let count = 64 / bits
+        let first = if q { count } else { 0 }
+        for i in 0..count {
+            let a = lane(cpu, n, bits, first + i)
+            vi_put(mut r, bits * 2, i, vi_extend(a, bits, u).to_u64() << (imm - bits))
+        }
+    } else {
+        return .Unsupported
+    }
+    vl_commit(r, mut cpu, d, false)
+}

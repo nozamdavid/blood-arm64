@@ -1,0 +1,153 @@
+namespace arm64.atomic_tests
+
+priv fn atom_machine() -> arm64.Machine {
+    let m = arm64.Machine { cpu: arm64.Cpu { strict: false, sp: 16, nzcv: 0xb0000000 } }
+    m.cpu.x[0] = 16
+    m.cpu.x[4] = 0x1122334455667788
+    m.cpu.x[5] = 0xaabbccddeeff1234
+    for i in 0..32 {
+        m.data.push(i.to_u8())
+        m.perms.push(if i < 16 { 4 } else { 3 })
+    }
+    m
+}
+
+// Reset just PC and the four bytes of code. The monitor lives across ticks.
+priv fn issue(mut m: arm64.Machine, word: u32) -> arm64.Tick {
+    m.cpu.pc = 0
+    for i in 0..4 { m.data[i] = (word >> (8 * i).to_u32()).to_u8() }
+    m.tick()
+}
+
+test "LDAXP snapshot forks preserve the whole reservation across a fault and retry" {
+    let m = atom_machine()
+    assert issue(mut m, 0xc87f8c02) == .Advanced // ldaxp x2,x3,[x0]
+    assert m.cpu.exclusive_address == 16
+    assert m.cpu.exclusive_size == 16
+    assert m.cpu.x[2] == 0x1716151413121110
+    assert m.cpu.x[3] == 0x1f1e1d1c1b1a1918
+    assert m.cpu.exclusive_low == m.cpu.x[2]
+    assert m.cpu.exclusive_high == m.cpu.x[3]
+    let image = m.snapshot()
+    m.perms[31] = 1
+    assert issue(mut m, 0xc8221404) == arm64.Tick.Faulted { fault: arm64.Fault {
+        access: .Store, kind: .Permission, address: 16, width: 16,
+    } }
+    assert m.cpu.exclusive_size == 16
+    for i in 16..32 { assert m.data[i] == i.to_u8() }
+    m.perms[31] = 3
+    assert m.tick() == .Advanced
+    assert m.cpu.x[2] == 0
+    assert m.cpu.exclusive_size == 0
+    assert m.data[16] == 0x88 && m.data[31] == 0xaa
+    assert issue(mut m, 0xc8221404) == .Advanced
+    assert m.cpu.x[2] == 1
+    let fork = image.restore()
+    assert fork.cpu.exclusive_size == 16
+    fork.cpu.clear_exclusive()
+    assert issue(mut fork, 0xc8221404) == .Advanced
+    assert fork.cpu.x[2] == 1
+    assert fork.data[16] == 16 && fork.data[31] == 31
+}
+
+test "single-CPU monitor matches by size and address even after local writes" {
+    let m = atom_machine()
+    assert issue(mut m, 0x887f0c02) == .Advanced // ldxp w2,w3,[x0]
+    assert m.cpu.exclusive_size == 8
+    assert m.cpu.exclusive_low == 0x1716151413121110
+    assert m.cpu.x[2] == 0x13121110 && m.cpu.x[3] == 0x17161514
+    assert issue(mut m, 0xf9000006) == .Advanced // str x6,[x0]
+    assert m.data[16] == 0
+    assert issue(mut m, 0xf8e40007) == .Advanced // ldaddal x4,x7,[x0]
+    assert m.cpu.x[7] == 0
+    assert issue(mut m, 0xc802fc04) == .Advanced // stlxr w2,x4,[x0]
+    assert m.cpu.x[2] == 0
+    assert m.cpu.exclusive_size == 0
+    assert issue(mut m, 0x489fffe4) == .Advanced // stlrh w4,[sp]
+    assert issue(mut m, 0x48dfffe2) == .Advanced // ldarh w2,[sp]
+    assert m.cpu.x[2] == 0x7788
+    assert m.cpu.exclusive_size == 0
+}
+
+test "misaligned STXR faults even on monitor miss, aligned miss skips translation" {
+    let m = atom_machine()
+    assert issue(mut m, 0xc85ffc02) == .Advanced
+    m.cpu.x[0] = 33
+    assert issue(mut m, 0xc802fc04) == arm64.Tick.Faulted { fault: arm64.Fault {
+        access: .Store, kind: .Alignment, address: 33, width: 8,
+    } }
+    assert m.cpu.exclusive_size == 8
+    m.cpu.x[0] = 32
+    assert m.tick() == .Advanced
+    assert m.cpu.x[2] == 1 && m.cpu.exclusive_size == 0
+    assert issue(mut m, 0xc85ffc02) == arm64.Tick.Faulted { fault: arm64.Fault {
+        access: .Load, kind: .Bounds, address: 32, width: 8,
+    } }
+}
+
+test "invalid encodings, unavailable features and legacy frames cannot perform atomic writes" {
+    let m = atom_machine()
+    let rejected: [u32; 9] = [
+        0xc8df7c02, 0xc8dffc02 ^ 0x10000, 0xc85ffc02 ^ 0x400, // LOR, non-31 Rs or Rt2
+        0x48237c04, 0x48227c05, 0x48227804, // CASP odd pair registers or bad Rt2
+        0xf8249007, 0xf824c007, 0xfc240007, // reserved, RCpc, SIMD
+    ]
+    for word in rejected {
+        assert issue(mut m, word) == arm64.Tick.Unsupported { word }
+        assert m.cpu == atom_machine().cpu
+        for i in 4..32 { assert m.data[i] == i.to_u8() }
+    }
+    m.cpu.isa = 0
+    assert issue(mut m, 0xf8e4001f) == arm64.Tick.Unsupported { word: 0xf8e4001f }
+    assert issue(mut m, 0xc85ffc02) == .Advanced
+    m.cpu.extended = false
+    assert issue(mut m, 0xc802fc04) == arm64.Tick.Unsupported { word: 0xc802fc04 }
+    assert m.cpu.exclusive_size == 8
+    assert m.data[16] == 16
+}
+
+test "byte LDSMAX and LDSMIN compare all signed byte pairs and zero-extend the old value" {
+    let m = atom_machine()
+    for old in 0..256 {
+        for arg in 0..256 {
+            let a = old.to_u8().to_i8()
+            let b = arg.to_u8().to_i8()
+            m.data[16] = old.to_u8()
+            m.cpu.x[2] = 0xff00 + arg
+            assert issue(mut m, 0x38224004) == .Advanced // ldsmaxb w2,w4,[x0]
+            assert m.data[16] == (if a > b { a } else { b }).to_u8()
+            assert m.cpu.x[4] == old
+            m.data[16] = old.to_u8()
+            assert issue(mut m, 0x38225004) == .Advanced // ldsminb w2,w4,[x0]
+            assert m.data[16] == (if a < b { a } else { b }).to_u8()
+            assert m.cpu.x[4] == old
+        }
+    }
+}
+
+test "CASP permits X30 and XZR, and compares both lanes before writeback" {
+    let m = atom_machine()
+    m.cpu.x[30] = 0x1716151413121110
+    // Compare X30,XZR. A mismatching high half must leave both halves intact.
+    assert issue(mut m, 0x483e7c04) == .Advanced
+    for i in 16..32 { assert m.data[i] == i.to_u8() }
+    assert m.cpu.sp == 16
+    for i in 24..32 { m.data[i] = 0 }
+    assert issue(mut m, 0x483e7c04) == .Advanced
+    assert m.data[16] == 0x88 && m.data[31] == 0xaa
+    // Replace both with X30,XZR after comparing against X4,X5.
+    assert issue(mut m, 0x48247c1e) == .Advanced
+    for i in 16..24 { assert m.data[i] == i.to_u8() }
+    for i in 24..32 { assert m.data[i] == 0 }
+    assert m.cpu.sp == 16
+}
+
+test "CLREX closes the monitor even with a non-default immediate" {
+    let m = atom_machine()
+    assert issue(mut m, 0xc85ffc02) == .Advanced
+    assert issue(mut m, 0xd503345f) == .Advanced // clrex #4
+    assert m.cpu.exclusive_size == 0
+    assert issue(mut m, 0xc802fc04) == .Advanced
+    assert m.cpu.x[2] == 1
+    assert m.data[16] == 16
+}

@@ -262,3 +262,13 @@ encodings, 6,144 faults and 130 breakpoints. Seed 502 produced 92,926
 retirements, 465 illegal encodings, 9,797 faults and 130 breakpoints.
 Both runs matched kwemu in every case. The runs reuse the same words with
 different input states. The results only establish agreement on these inputs.
+
+## Release packaging
+
+After the kernel, terminal dependencies and optional JIT have been built,
+`browser/release.sh` builds the small desktop and creates the static site
+archive, Linux sources, Debian source packages and SHA-256 manifest in
+`build/browser/release/`. It verifies upstream inputs and does not upload
+files. The hosted build starts on the desktop. Use `?distro=board` for the
+serial console. To host a downloaded archive, extract it at an HTTPS site
+root or subdirectory and serve `.mjs` as JavaScript.

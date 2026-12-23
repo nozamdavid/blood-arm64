@@ -100,7 +100,8 @@ kernels and matching modules. It uses a custom [initramfs entry point](../distro
 to load drivers and open a root shell. The kernel binaries are unpatched.
 The Alpine package uses an EFI zboot wrapper whose gzip payload is extracted
 before boot. The Debian initramfs uses zstd compression to fit the 128 MiB
-board. Install `zstd` and `mkfs.ext4` in addition to the board prerequisites.
+board. Follow the [distribution prerequisites](../distros/README.md#build-and-run),
+including Python 3.12+, `zstd` and `mkfs.ext4`.
 
 ```sh
 distros/vendor.sh alpine debian

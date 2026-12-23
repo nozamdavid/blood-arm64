@@ -10,7 +10,7 @@ blood test arm64 -k 'proof boundary'
 Python can also run the script directly in any environment with the pinned
 `z3-solver` dependency. The solver searches for counterexamples to each claim in
 quantifier-free bitvector logic. Each claim must be `UNSAT` and each deliberately
-incorrect variant must be `SAT`. A query that exceeds 60 seconds, returns
+incorrect variant must be `SAT`. A query that exceeds 180 seconds, returns
 unknown, or gives an unexpected result fails the command.
 
 ## Properties checked

@@ -48,6 +48,7 @@ clang-21 943b013e1f8e0ae4940a41406dd4f63e468e435054cbf5db5951a6dbbd3785ec
 libclang-common-21-dev 8cac87266a164b961d85ebcc583806454957ba05429c74e87c4de5e9de2730aa
 libclang-cpp21 68d5b7f5f1a9e4861f91ef51ea89724214a94caa3703fd311f344b53780c0088
 libllvm21 f1f058fff19f9d711c32b9efe5cd473dd2f0e7d5338d082fa5a25858322048cd
+llvm-21 9c5dab1ac8b64afb4bc7a749f9e1bd0f506570a603bbe3aed78b8d3bf0bec0cc
 lld-21 956fff1ab75aaa2039de4e9237a18827e4f3fda1e485766e52f85107aee777d2
 PACKAGES
 
@@ -76,6 +77,28 @@ python3 -m venv .venv
     --require-hashes --only-binary=:all: -r ci/requirements.txt
 
 bash tests/check.sh
+.venv/bin/python verification/prove_memory.py
 npm --prefix browser --cache "$scratch/npm-cache" ci --ignore-scripts --include=dev --no-audit --no-fund
 npm --prefix browser run build
 npm --prefix browser test
+npm --prefix browser run images
+npm --prefix browser run test:distros
+npm --prefix browser run build:multicore
+npm --prefix browser run test:multicore
+
+# Build and boot the upstream kernel using unprivileged Noble build tools.
+mkdir -p build/fullsystem/tools
+while read -r path checksum; do
+    archive=$(fetch "$ubuntu_pool/$path" "$checksum")
+    dpkg-deb --extract "$archive" build/fullsystem/tools
+done <<'PACKAGES'
+b/bc/bc_1.07.1-3ubuntu4_amd64.deb cb85d5929476088533b3c5e1db2de5ab4593a69fa54243710f762197dbaea60d
+b/bison/bison_3.8.2+dfsg-1build2_amd64.deb 18f487c400da3e968a44ecb3783a443641bcd14e2b080ed9ed1167f4aa2c1612
+d/device-tree-compiler/device-tree-compiler_1.7.0-2build1_amd64.deb b2c1e8c86f18b6bda26408f92bfb9ec1a1e40bfdc41f1034600ccd68e82d2ed7
+f/flex/flex_2.6.4-8.2build1_amd64.deb c5604f55827b50e3f568b4731b7799f86b147454c867be02bc141d9d8ce561ff
+d/device-tree-compiler/libfdt1_1.7.0-2build1_amd64.deb 274d20dfab9d6b216b5de85446a93f6ce5b2cd82c847b8dfdc508577f76eb96a
+m/m4/m4_1.4.19-4build1_amd64.deb 30ea715845a1863abd55d11e47ab91513130bf347852d4cdeae69e9d98fa795c
+PACKAGES
+JOBS="${JOBS:-4}" fullsystem/build.sh
+node fullsystem/test.mjs --native --idle
+npm --prefix browser run build:board

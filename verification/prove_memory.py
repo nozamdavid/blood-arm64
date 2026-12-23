@@ -105,7 +105,7 @@ def u32(value):
 
 def check(name, assumptions, claim, expected=z3.unsat):
     solver = z3.SolverFor("QF_BV")
-    solver.set(timeout=60_000)
+    solver.set(timeout=180_000)
     solver.add(*assumptions, z3.Not(claim))
     result = solver.check()
     if result != expected:

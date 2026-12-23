@@ -28,8 +28,12 @@ def load(path):
     return lib
 
 
-def instruction(rng):
-    """A random word, mostly from the transfer encodings, with random registers."""
+def instruction(rng, corpus):
+    """A real word from the corpus, or a random one biased to the transfer encodings."""
+    if corpus and rng.randrange(2):
+        word = rng.choice(corpus)
+        # Vary the registers of half of them.
+        return word ^ (rng.getrandbits(10) if rng.randrange(2) else 0)
     word = rng.getrandbits(32)
     pick = rng.randrange(10)
     if pick < 3:  # scalar and vector loads and stores, every addressing mode
@@ -49,10 +53,10 @@ def instruction(rng):
     return word
 
 
-def case(rng):
+def case(rng, corpus):
     base = rng.choice((0x1000, 0, 0x0080000000000000, U64 - SIZE + 1, rng.getrandbits(60) & ~15))
     data = bytearray(rng.randbytes(SIZE))
-    words = [instruction(rng) for _ in range(rng.randrange(1, 5))]
+    words = [instruction(rng, corpus) for _ in range(rng.randrange(1, 5))]
     for i, word in enumerate(words):
         data[i * 4:i * 4 + 4] = word.to_bytes(4, "little")
     perms = bytearray([7]) * SIZE
@@ -69,9 +73,17 @@ def case(rng):
         return value
 
     frame = [0] * 110
+    # Half the cases keep every base register well inside the window.
+    inside = rng.randrange(2)
+
+    def register():
+        if inside:
+            return (base + rng.choice((128, 256, 264, 288, 320)) + rng.choice((0, 0, 0, 1, 4))) & U64
+        return address() if rng.randrange(3) else rng.choice((0, 1, 8, 16, U64, rng.getrandbits(64)))
+
     for i in range(31):
-        frame[i] = address() if rng.randrange(3) else rng.choice((0, 1, 8, 16, U64, rng.getrandbits(64)))
-    frame[31] = address()
+        frame[i] = register()
+    frame[31] = register() if inside else address()
     frame[32] = base
     frame[33] = rng.randrange(16) << 28
     for i in range(34, 98):
@@ -105,14 +117,20 @@ def main():
     ap.add_argument("candidate")
     ap.add_argument("--cases", type=int, default=1_000_000)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--corpus", help="instruction words, one hex word per line start "
+                                     "(build/coverage/words.txt)")
     args = ap.parse_args()
+    corpus = []
+    if args.corpus:
+        with open(args.corpus) as lines:
+            corpus = [int(line.split()[0], 16) for line in lines if line.strip()]
     before, after = load(args.baseline), load(args.candidate)
     rng = random.Random(args.seed)
     statuses = collections.Counter()
     retired = 0
     for index in range(args.cases):
         legacy = rng.randrange(8) == 0
-        base, data, perms, frame, budget = case(rng)
+        base, data, perms, frame, budget = case(rng, corpus)
         if legacy:
             frame[33] &= 0xF0000000
         expected = run(before, legacy, base, data, perms, frame, budget)

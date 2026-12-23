@@ -64,6 +64,14 @@ dpkg-deb --extract "$archive" "$tools/llvm"
 export PATH="$tools/blood:$tools/llvm/usr/lib/llvm-21/bin:$tools/node/bin:$tools/python/bin:$PATH"
 export LD_LIBRARY_PATH="$tools/llvm/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+# Clang searches installed toolchain directories before PATH. Keep LTO on
+# the same LLVM version as Blood even on hosts with a system ld.lld.
+export BLOOD_LLVM_BIN="$tools/llvm/usr/lib/llvm-21/bin"
+cat >"$tools/blood/clang" <<'DRIVER'
+#!/bin/sh
+exec "$BLOOD_LLVM_BIN/clang" "-B$BLOOD_LLVM_BIN" "$@"
+DRIVER
+chmod +x "$tools/blood/clang"
 blood --version
 clang --version
 wasm-ld --version

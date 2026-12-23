@@ -1,6 +1,6 @@
 # Implementation status
 
-The current target is unkernel's AArch64 EL0 interpreter profile. The
+The core targets unkernel's AArch64 EL0 interpreter profile. The board adds a Linux-capable subset of EL1. The
 [standalone CPU](README.md#supported-profile) implements families in all
 nine allocated top-level decoder groups. No mismatch remains in the
 recorded kwemu inventories. Exhaustive ISA equivalence is open.
@@ -14,11 +14,16 @@ recorded kwemu inventories. Exhaustive ISA equivalence is open.
 | Standalone Linux userspace | [Static musl guests](standalone/README.md), ten hello syscall boundaries matched Unicorn. Eight more ELFs matched kwemu stdout and exit over 276,989,445 Blood retirements. | Test-only syscall handling, no general OS or dynamic linker |
 | Wasm JIT | [1,759 checks](jit/README.md) and 771 independent budget prefixes | Optional 34-slot translator. Load-heavy loops were faster in the batched interpreter. |
 | Native unkernel | [528 direct comparisons](integration/README.md), fault retry and 8,478 lockstep ELF retirements with 6,087 Blood steps and 2,398 kwemu attempts | Hybrid, includes retry attempts |
-| Browser Linux | [Blood CPU](linuxcpu/run.blood) boots a [BusyBox shell](browser/README.md) without kwemu. A second boot runs eight static AArch64 tests under Linux and compares their output to reference fixtures. | The kernel itself is compiled to Wasm. One CPU, RAM only, no SMP or snapshot restoration. |
-| Linux memory and events | [Page walks](linuxcpu/mmu.blood), [permission model](linuxcpu/sv48) and [ABI tests](linuxcpu/test.mjs) cover access bits, split transfers, faults, retries, traps and interrupts. | Single CPU. Translation caches and reservations are scoped to a kernel entry. |
+| ARM64 Linux | [Blood board](fullsystem/README.md) boots the upstream 6.12 Image on native and Wasm hosts, runs a shell, delivers interrupts and powers off via PSCI. | One CPU, 128 MiB, configured kernel and initramfs. No block or network devices on this board. |
+| Browser distributions | [BusyBox, Alpine and Debian](browser/README.md) run ARM64 programs including dynamic loaders without kwemu. Reboot tests read back data from ext4. | Linux is compiled to Wasm here. Distribution disks are per origin. Guest HTTP is limited to named routes. |
+| SMP and snapshots | [Two CPU workers](multicore/README.md) run a contention test and resume a live shell and files from a snapshot. | Separate unkernel build. Host-dependent scheduling. No external disks or network in this mode. |
+| Memory and events | [Symbolic checks](verification/README.md) cover mapping bounds, permission indexing and byte routing. [ABI tests](linuxcpu/test.mjs) exercise faults and retries. | The solver checks a handwritten model. Successful page translations are assumed for byte routing. |
+| CI and performance | [Local bootstrap](ci/README.md) and [native comparisons](bench/run.sh) run from the project root. | Performance depends on the processor, compiler and guest workload. |
 
-## Next milestone
+## Further work
 
-Exercise a larger Linux userspace with a dynamically linked loader and
-persistent disk. Keep the CPU-only browser build independent of the
-test-only reference engine.
+Extend the privileged board's device support to cover a writable block
+device and additional kernel configurations. Track unsupported instructions
+and architectural features independently of successful Linux boots. Expand
+verification to the page-table walk, exception entry and return, and
+exclusive-monitor invalidation across CPUs.

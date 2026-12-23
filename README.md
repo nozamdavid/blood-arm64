@@ -2,26 +2,31 @@
 
 # blood-arm64
 
-A standalone AArch64 userspace interpreter in [Blood](https://github.com/anomalyco/blood).
-The [CPU package](arm64/package.blood) runs on native hosts and WebAssembly.
-It has no host capabilities. The caller supplies code, memory and permissions,
-and handles faults, system calls and other exits. Linux, the browser, ELF
-loading and scheduling live outside the CPU.
+An AArch64 interpreter written in [Blood](https://github.com/anomalyco/blood)
+for native hosts and WebAssembly. The [full-system board](fullsystem/README.md)
+boots an upstream Linux 6.12 ARM64 kernel to an interactive BusyBox shell.
+Blood executes both kernel (EL1) and user (EL0) instructions, translates
+addresses and drives the timer, interrupt controller and serial port.
 
+- **Boot the ARM64 kernel in a browser.** Follow the
+  [console guide](browser/README.md). The standalone board needs no kwemu,
+  unkernel or host VM. It has one CPU and 128 MiB of volatile RAM.
+- **Run Alpine or Debian, or try two CPUs and a live snapshot.** The
+  [additional machines](browser/README.md#distributions-storage-and-networking)
+  use unkernel's WebAssembly Linux port. The [Blood CPU](linuxcpu/run.blood)
+  executes all ARM64 userspace code. The distribution machines have
+  separate persistent overlays and restricted HTTP networking. The
+  [two-CPU machine](multicore/README.md) runs BusyBox in shared memory.
 - **Run a program on Blood alone.** The [sum example](guest/main.blood)
   computes 39 and replays from a snapshot. The [static ELF host](standalone/README.md)
   runs musl startup, a hello program and eight upstream instruction tests
   without kwemu fallback.
-- **Boot Linux with Blood as the only ARM64 CPU.** The [browser console](browser/README.md)
-  runs unkernel's WebAssembly Linux and BusyBox. [Blood](linuxcpu/run.blood)
-  executes all AArch64 userspace instructions, walks Linux page tables and
-  delivers events to the kernel. The browser build removes kwemu. The
-  separate [native integration harness](integration/README.md) retains
-  hybrid dispatch for comparison.
 - **Audit coverage.** See the [per-family report](coverage/REPORT.md),
   [comparison method](coverage/README.md) and [roadmap](ROADMAP.md).
-  The target is kwemu's AArch64 EL0 profile. Instruction samples and guest
-  runs cannot establish complete ISA coverage.
+  The EL0 comparison target is kwemu's AArch64 profile. The board adds
+  the EL1 subset required by the configured kernel. Complete ISA coverage
+  remains open. See [symbolic memory proofs](verification/README.md) for
+  what has been verified across input ranges.
 
 ## Quick start
 
@@ -37,7 +42,7 @@ export PATH="$PWD/.toolchain:$PWD/.toolchain/lld/usr/lib/llvm-21/bin:$PATH"
 
 blood pkg fetch
 blood check
-blood lint arm64 example guest linuxcpu linuxcpu/sv48
+blood lint arm64 example guest linuxcpu linuxcpu/sv48 fullsystem
 blood test
 blood test --release
 blood run example.main
@@ -109,10 +114,18 @@ The default ISA mask `0xff` follows unkernel a406e9d. For 8c60aa6 use
 exact bridge settings and tagged entry-PC behavior. The counter reads
 retired instructions before the current word. Hints and barriers can
 complete immediately. The flat-memory CPU has no MMU. The Linux adapter
-adds a [software page-table walker](linuxcpu/mmu.blood). The project does
-not implement SMP memory ordering, privileged ARM execution, SVE or SME.
+adds a [software page-table walker](linuxcpu/mmu.blood). The [board](fullsystem/README.md)
+has its own ARM stage-1 MMU. [SMP](multicore/README.md) uses atomic
+operations and a shared transfer lock. Its memory ordering has limits,
+particularly for concurrent kernel accesses. SVE and SME are unsupported.
 
 ## Native, Wasm and independent checks
+
+[CI](ci/README.md) bootstraps the pinned toolchain and runs the core and
+Linux tests on x86-64 Linux. To compare native interpreter throughput with
+kwemu, see the [benchmark harness](bench/run.sh). The
+[native integration harness](integration/README.md) uses hybrid dispatch
+for comparison only.
 
 Install Node 24, wasm-ld 21, Python 3 and [uv](https://docs.astral.sh/uv/).
 For unkernel checks also use Zig 0.16.0, llvm-mc-21, llvm-objdump-21 and a

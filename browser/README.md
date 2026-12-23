@@ -6,9 +6,9 @@ port compiled to Wasm. All ARM64 userspace code, including init, BusyBox
 and additional ELFs, runs on the [Blood CPU](../linuxcpu/run.blood).
 The CPU implements EL0. It does not boot a privileged ARM kernel image.
 
-The host serves static files. Linux, the terminal and the CPU run in the tab.
-The guest has one CPU and 256 MiB of RAM. A restart discards changes.
-There is no attached distro disk or configured guest network.
+Linux, the terminal and the CPU run in the tab. The default BusyBox
+guest has one CPU and 256 MiB of RAM. Restarting it discards changes.
+Optional distribution images use 512 MiB and a persistent overlay.
 
 ## Run
 
@@ -38,6 +38,39 @@ cat /tmp/roundtrip
 The pinned image reports `Linux 7.3.8+ aarch64`. The pipeline prints 55.
 Use **Power off** to halt the guest and **Restart** to boot a fresh one.
 
+## Distributions, storage and networking
+
+Run these commands after the browser build and before starting the server.
+Restart an existing server to make newly installed images available.
+
+```sh
+npm --prefix browser run images
+npm --prefix browser run test:distros
+```
+
+[The installer](distros.mjs) downloads the pinned Alpine and Debian EROFS
+images through the SDK. It verifies SHA-256 before installation and the server
+checks both size and digest at startup. The server supports HTTP byte ranges.
+Select [Alpine](http://localhost:4179/?distro=alpine) or
+[Debian](http://localhost:4179/?distro=debian) to try their native ARM64
+dynamic loaders and package tools. The [test](distros-test.mjs) boots and
+reboots each image from loopback under Node, checks `apk --version` or
+`apt --version`, exercises guest TCP and reads a marker back from ext4.
+
+Each distribution gets a separate ext4 data disk in IndexedDB for the
+current browser origin. Clearing site data or eviction can lose that disk.
+Use **Power off** before closing a tab and wait for the guest to report a
+clean disk. Append `&data=0` for an ephemeral session.
+
+The single-CPU unkernel guests have restricted HTTP networking. Try
+`wget -qO- http://vm.local/` for the local test route or
+`wget -qO- http://deb.debian.org/debian/README` to reach a public mirror.
+[The bridge](serve.mjs) forwards GET and HEAD under the configured Alpine,
+Debian and Debian Security mirror paths over HTTPS. Arbitrary destinations,
+redirects, guest TLS and inbound connections are unavailable. Some package
+manager defaults require protocols outside these routes. Use `?net=0` or
+append `&net=0` to disable the network.
+
 ## What runs in the tab
 
 - [The build](build.mjs) pins the kernel and SDK by SHA-256 from
@@ -58,7 +91,7 @@ Use **Power off** to halt the guest and **Restart** to boot a fresh one.
   while keeping the interpreter's own stack and heap separate.
   [JavaScript](site/dispatch.mjs) connects the modules, checks retirement
   accounting and reports event counters. It implements no ARM instructions.
-- The server exposes only `build/browser/blood/`. The upstream licenses
+- The server serves the console from `build/browser/blood/`. The upstream licenses
   and notices are under `notices/`. Neither the npm install nor the
   upstream Git checkout is patched. Snapshots from the hybrid VM are
   incompatible. This build fixes the ISA profile at `0x3ff`.

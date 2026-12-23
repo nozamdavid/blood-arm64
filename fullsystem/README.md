@@ -69,6 +69,24 @@ blood-arm64 # poweroff -f
 reboot: Power down
 ```
 
+## Time to the shell
+
+After building the board, run `node fullsystem/benchmark.mjs` from the
+repository root. The [benchmark](benchmark.mjs) compiles the current board
+twice, using the arm64 package at `693c06d` and the working copy. Override
+the original revision with `BENCH_BASELINE`. Both versions boot identical
+kernel, initramfs and device tree bytes. The harness checks the real prompt
+and clean shutdown on every run.
+
+The timer starts just before the first CPU step and ends at the first
+250,000-iteration slice that prints the prompt. It excludes compilation,
+asset loading, allocation and shutdown. Idle time advances in the guest
+without waiting for a browser timer. After a warm-up for each build, five
+samples per build alternate execution order. On a Ryzen 9 9950X3D with
+Node 24.23.0, median elapsed time was 1,161 ms with the baseline and 1,027 ms
+with the optimized interpreter. These are local measurements and can vary
+with host load.
+
 ## Reproduction and licensing
 
 [build.sh](build.sh) writes to `build/fullsystem/`. It generates a native

@@ -1,0 +1,68 @@
+namespace arm64.tests
+
+// Guards the per-width specializations of the permission gate and the word
+// sized loads and stores: every transfer width, with each byte of a 48 byte
+// window denied in turn, aligned and misaligned, in both alignment modes.
+test "each transfer width moves exactly its bytes or faults without effects" {
+    // STR B/H/W/X/Q1 at [x0]. Setting bit 22 gives the matching LDR.
+    let stores: [u32; 5] = [0x39000001, 0x79000001, 0xb9000001, 0xf9000001, 0x3d800001]
+    for size in 0..5 {
+        let width: u64 = 1 << size
+        for load in 0..2 {
+            let word = stores[size] | (load.to_u32() << 22)
+            for denied in 0..49 {
+                for skew in 0..2 {
+                    for strict in 0..2 {
+                        let data: [u8; 48] = [0; 48]
+                        let perms: [u8; 48] = [arm64.READ | arm64.WRITE; 48]
+                        for i in 0..48 { data[i] = 0x80 | i.to_u8() }
+                        if denied < 48 {
+                            perms[denied] = if load == 1 { arm64.WRITE } else { arm64.READ }
+                        }
+                        let before = data
+                        let start = 16 + skew
+                        let cpu = arm64.Cpu { pc: 0x40, strict: strict == 1 }
+                        cpu.x[0] = 0x100 + start
+                        cpu.x[1] = 0x1122334455667788
+                        cpu.v[2] = 0x1122334455667788
+                        cpu.v[3] = 0x99aabbccddeeff00
+                        let saved = cpu.clone()
+                        let outcome = arm64.execute_word(mut cpu, word, mut data, perms, 0x100)
+                        let access: arm64.Access = if load == 1 { .Load } else { .Store }
+                        let misaligned = strict == 1 && (start % width) != 0
+                        if misaligned || (denied >= start && denied < start + width) {
+                            let kind: arm64.FaultKind = if misaligned { .Alignment } else { .Permission }
+                            assert outcome == arm64.Tick.Faulted { fault: arm64.Fault {
+                                kind, access, address: 0x100 + start, width,
+                            } }
+                            assert cpu == saved
+                            assert data == before
+                        } else if load == 0 {
+                            assert outcome == .Advanced
+                            let expected = before
+                            for i in 0..width {
+                                let source: u64 = if i < 8 { 0x1122334455667788 } else { 0x99aabbccddeeff00 }
+                                expected[start + i] = (source >> (8 * (i % 8))).to_u8()
+                            }
+                            assert data == expected
+                        } else {
+                            assert outcome == .Advanced
+                            assert data == before
+                            let low: u64 = 0
+                            let high: u64 = 0
+                            for i in 0..width {
+                                let byte = before[start + i].to_u64() << (8 * (i % 8))
+                                if i < 8 { low |= byte } else { high |= byte }
+                            }
+                            if size == 4 {
+                                assert cpu.v[2] == low && cpu.v[3] == high
+                            } else {
+                                assert cpu.x[1] == low
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

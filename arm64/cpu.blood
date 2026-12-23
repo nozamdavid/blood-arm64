@@ -48,6 +48,7 @@ pub fn step(mut cpu: Cpu, word: u32) -> Outcome {
     result
 }
 
+@inline(always)
 priv fn execute(mut cpu: Cpu, word: u32) -> Outcome {
     match (word >> 25) & 15 {
         10 | 11 => {

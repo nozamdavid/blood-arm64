@@ -12,6 +12,7 @@ priv fn extend_operand(value: u64, option: u32) -> u64 {
     }
 }
 
+@inline(always)
 priv fn dp_shift_extend(mut cpu: Cpu, word: u32, rn: u64, rd: u64, mask: u64) -> Outcome {
     let wide = (word >> 31) != 0
     let arithmetic = (word & 0x01000000) != 0
@@ -39,6 +40,7 @@ priv fn dp_shift_extend(mut cpu: Cpu, word: u32, rn: u64, rd: u64, mask: u64) ->
     finish_integer(mut cpu, rd, result, false)
 }
 
+@inline(always)
 priv fn dp_register(mut cpu: Cpu, word: u32, rn: u64, rd: u64, mask: u64) -> Outcome {
     let rm = ((word >> 16) & 31).to_u64()
     let a = read_zr(cpu, rn) & mask

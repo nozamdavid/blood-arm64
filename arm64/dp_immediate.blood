@@ -41,6 +41,7 @@ priv fn bitfield(word: u32, src: u64, dst: u64, mask: u64) -> Option<u64> {
     .Some(result & mask)
 }
 
+@inline(always)
 priv fn dp_immediate(mut cpu: Cpu, word: u32, rn: u64, rd: u64, mask: u64) -> Outcome {
     let op = (word >> 29) & 3
     let result: u64 = 0

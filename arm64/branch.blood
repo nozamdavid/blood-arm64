@@ -25,6 +25,7 @@ priv fn relative(pc: u64, field: u32, width: u32) -> u64 {
     pc.wrapping_add((displacement.to_i64() * 4).to_u64())
 }
 
+@inline(always)
 priv fn branch(mut cpu: Cpu, word: u32) -> Outcome {
     let next = cpu.pc.wrapping_add(4)
     let target = next

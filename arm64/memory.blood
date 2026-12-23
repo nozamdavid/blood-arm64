@@ -35,6 +35,9 @@ priv fn validate(perms: [u8], base: u64, address: u64, width: u64, access: Acces
     validate_span(perms, base, address, width, access, true)
 }
 
+// Inlined into callers that pass a constant width, which turns the remainder
+// into a mask and unrolls the permission loop.
+@inline(always)
 priv fn validate_span(perms: [u8], base: u64, address: u64, width: u64, access: Access, aligned: bool) -> Option<Fault> {
     let fault = Fault { kind: .Alignment, access, address, width }
     if aligned && address % width != 0 { return .Some(fault) }
@@ -54,16 +57,20 @@ priv fn validate_span(perms: [u8], base: u64, address: u64, width: u64, access: 
     .None
 }
 
+// Transfer elements are 1, 2, 4 or 8 bytes. Q registers use two calls.
+@inline(always)
 priv fn read_le(data: [u8], offset: u64, width: u64) -> u64 {
-    let value: u64 = 0
-    for i in 0..width {
-        value |= data[offset + i].to_u64() << (8 * i)
+    match width {
+        8 => std.bytes.load_u64_le(data, offset),
+        4 => std.bytes.load_u32_le(data, offset).to_u64(),
+        2 => std.bytes.load_u16_le(data, offset).to_u64(),
+        _ => data[offset].to_u64(),
     }
-    value
 }
 
 /// Fetch and retire at most one instruction from a contiguous guest mapping.
 /// Permissions have one R/W/X bit mask per byte. Rejection never changes state.
+@inline(always)
 pub fn tick(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64) -> Tick {
     if data.len() != perms.len() || (data.len() > 0 && data.len() - 1 > std.u64.MAX - base) {
         return .InvalidMap
@@ -87,11 +94,18 @@ pub fn execute_word(mut cpu: Cpu, word: u32, mut data: [u8], perms: [u8], base: 
     retire(mut cpu, mut data, perms, base, word, pc)
 }
 
+@inline(always)
 priv fn retire(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32, pc: u64) -> Tick {
     let saved = cpu.pc
     cpu.pc = pc
+    // .Advanced is returned as a fresh value: dispatch wrote only its tag, and
+    // reloading the whole enum from memory stalls the host CPU on every step.
     let result = dispatch(mut cpu, mut data, perms, base, word)
-    if result is .Advanced || result is .Syscall { .. } {
+    if result is .Advanced {
+        if cpu.events { cpu.counter = cpu.counter.wrapping_add(1) }
+        return .Advanced
+    }
+    if result is .Syscall { .. } {
         if cpu.events { cpu.counter = cpu.counter.wrapping_add(1) }
     } else {
         cpu.pc = saved
@@ -99,6 +113,7 @@ priv fn retire(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32, 
     result
 }
 
+@inline(always)
 priv fn dispatch(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32) -> Tick {
     if (word & 0x0a000000) == 0x08000000 {
         if (word & 0xbe000000) == 0x0c000000 {
@@ -123,10 +138,30 @@ priv fn dispatch(mut cpu: Cpu, mut data: [u8], perms: [u8], base: u64, word: u32
     }
 }
 
-priv fn write_le(mut data: [u8], offset: u64, width: u64, value: u64) {
+@inline(always)
+priv fn put_bytes(mut data: [u8], offset: u64, width: u64, value: u64) {
     for i in 0..width { data[offset + i] = (value >> (8 * i)).to_u8() }
 }
 
+// Constant counts let adjacent byte stores merge into one word store.
+@inline(always)
+priv fn write_le(mut data: [u8], offset: u64, width: u64, value: u64) {
+    match width {
+        8 => put_bytes(mut data, offset, 8, value),
+        4 => put_bytes(mut data, offset, 4, value),
+        2 => put_bytes(mut data, offset, 2, value),
+        _ => put_bytes(mut data, offset, width, value),
+    }
+}
+
+// Specialize the usual transfer widths. validate_span stays the only gate.
+@inline(always)
 priv fn validate_data(cpu: Cpu, perms: [u8], base: u64, address: u64, width: u64, access: Access) -> Option<Fault> {
-    validate_span(perms, base, address, width, access, cpu.strict)
+    match width {
+        8 => validate_span(perms, base, address, 8, access, cpu.strict),
+        4 => validate_span(perms, base, address, 4, access, cpu.strict),
+        16 => validate_span(perms, base, address, 16, access, cpu.strict),
+        1 => validate_span(perms, base, address, 1, access, cpu.strict),
+        _ => validate_span(perms, base, address, width, access, cpu.strict),
+    }
 }

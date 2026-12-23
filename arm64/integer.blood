@@ -1,6 +1,7 @@
 namespace arm64
 
 // Use only for operands where register 31 denotes a zero register.
+@inline(always)
 priv fn read_zr(cpu: Cpu, reg: u64) -> u64 {
     if reg == 31 { 0 } else { cpu.x[reg] }
 }
@@ -29,6 +30,7 @@ priv fn nz_bits(value: u64, sign: u64) -> u32 {
 }
 
 // Truncated operands. SUB uses a + (~b) + 1 and SBC takes C instead.
+@inline(always)
 priv fn add_with_carry(mut cpu: Cpu, word: u32, a: u64, b: u64, mask: u64, carry: u64) -> u64 {
     let rhs = if (word & 0x40000000) != 0 { b ^ mask } else { b }
     let partial = a.wrapping_add(rhs) & mask
@@ -57,6 +59,7 @@ priv fn logical(mut cpu: Cpu, word: u32, a: u64, b: u64, mask: u64) -> u64 {
     result
 }
 
+@inline(always)
 priv fn finish_integer(mut cpu: Cpu, rd: u64, result: u64, write_sp: bool) -> Outcome {
     if rd != 31 {
         cpu.x[rd] = result
@@ -67,6 +70,7 @@ priv fn finish_integer(mut cpu: Cpu, rd: u64, result: u64, write_sp: bool) -> Ou
     .Advanced
 }
 
+@inline(always)
 priv fn integer(mut cpu: Cpu, word: u32) -> Outcome {
     let mask: u64 = if (word >> 31) != 0 { std.u64.MAX } else { 0xffffffff }
     let rn = ((word >> 5) & 31).to_u64()

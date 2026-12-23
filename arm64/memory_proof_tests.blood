@@ -1,0 +1,59 @@
+namespace arm64.tests
+
+test "proof boundary: accept a store ending at MAX and reject an overrun" {
+    let word: u32 = 0xf9000001 // STR X1, [X0]
+    let base = std.u64.MAX - 7
+    let cpu = arm64.Cpu { pc: 0x80, strict: false, events: true }
+    cpu.x[0] = base
+    cpu.x[1] = 0x8877665544332211
+    let data: [u8; 8] = [0; 8]
+    let perms: [u8; 8] = [arm64.WRITE; 8]
+    let before = cpu.clone()
+
+    perms[7] = arm64.READ
+    assert arm64.execute_word(mut cpu, word, mut data, perms, base) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Permission, access: .Store, address: base, width: 8,
+    } }
+    assert cpu == before
+    assert data == [0; 8]
+    perms[7] = arm64.WRITE
+
+    cpu.x[0] = base + 1
+    let overrun = cpu.clone()
+    assert arm64.execute_word(mut cpu, word, mut data, perms, base + 1) == .InvalidMap
+    assert arm64.execute_word(mut cpu, word, mut data, perms, base) == arm64.Tick.Faulted { fault: arm64.Fault {
+        kind: .Bounds, access: .Store, address: base + 1, width: 8,
+    } }
+    assert cpu == overrun
+    assert data == [0; 8]
+
+    cpu = before.clone()
+    assert arm64.execute_word(mut cpu, word, mut data, perms, base) == .Advanced
+    assert data == [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+    let after = before.clone()
+    after.pc += 4
+    after.counter += 1
+    assert cpu == after
+}
+
+test "proof boundary: a pair cannot commit when its second element wraps out of the map" {
+    let base = std.u64.MAX - 7
+    let data: [u8; 8] = [0xa5; 8]
+    let perms: [u8; 8] = [arm64.READ | arm64.WRITE; 8]
+    let cpu = arm64.Cpu { pc: 0x80, events: true }
+    cpu.x[0] = base
+    cpu.x[1] = 0x0123456789abcdef
+    cpu.x[2] = 0xfedcba9876543210
+    let before = cpu.clone()
+
+    for mode in 0..2 {
+        // STP/LDP X1, X2, [X0], #16
+        let word: u32 = if mode == 0 { 0xa8810801 } else { 0xa8c10801 }
+        let access: arm64.Access = if mode == 0 { .Store } else { .Load }
+        assert arm64.execute_word(mut cpu, word, mut data, perms, base) == arm64.Tick.Faulted { fault: arm64.Fault {
+            kind: .Bounds, access, address: 0, width: 8,
+        } }
+        assert cpu == before
+        assert data == [0xa5; 8]
+    }
+}

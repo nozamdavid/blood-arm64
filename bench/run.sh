@@ -6,6 +6,7 @@
 #
 # BENCH_BASELINE selects the "before" revision (default 693c06d).
 # BENCH_TARGETS selects "native", "wasm" or both (default).
+# BENCH_ADAPTER selects the linuxcpu revision wrapped around both CPUs (HEAD).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -61,10 +62,10 @@ for side in base head; do
     )
 done
 
-# The browser adapter, always from the baseline, around each CPU.
+# The same committed browser adapter around each CPU.
 for side in base head; do
     mkdir -p "$out/linux-$side"
-    git archive "$baseline" linuxcpu | tar -xf - -C "$out/linux-$side"
+    git archive "${BENCH_ADAPTER:-HEAD}" linuxcpu | tar -xf - -C "$out/linux-$side"
     cp -r "$out/$side/arm64" "$out/$side/package.lock" "$out/linux-$side/"
     echo 'Workspace { members: ["arm64", "linuxcpu", "linuxcpu/sv48"] }' >"$out/linux-$side/workspace.blood"
     (

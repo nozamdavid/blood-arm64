@@ -9,6 +9,7 @@ slots, memory and permissions must match exactly.
 import argparse
 import collections
 import ctypes as c
+from pathlib import Path
 import random
 
 SIZE = 512
@@ -17,7 +18,7 @@ Buffer = c.c_uint8 * SIZE
 
 
 def load(path):
-    lib = c.CDLL(path)
+    lib = c.CDLL(str(Path(path).resolve()))
     for name, slots in (("arm64_run", 34), ("arm64_run_full", 110)):
         fn = getattr(lib, name)
         fn.restype = c.c_uint64

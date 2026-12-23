@@ -1,0 +1,12 @@
+namespace linuxcpu
+
+extern service Ram {
+    fn read32(address: u32) -> u32 = "ram_read32";
+    fn write32(address: u32, value: u32) = "ram_write32";
+    fn read8(address: u32) -> u32 = "ram_read8";
+    fn write8(address: u32, value: u32) = "ram_write8";
+}
+
+priv fn read64(p: u32) -> u64 needs { Ram } {
+    Ram.read32(p).to_u64() | (Ram.read32(p + 4).to_u64() << 32)
+}

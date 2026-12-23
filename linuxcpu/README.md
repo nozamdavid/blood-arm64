@@ -6,7 +6,8 @@
 run contract for a single CPU. There is no kwemu import, decoder or fallback
 in this module. The separate kernel Wasm instance handles Linux syscalls,
 page faults, scheduling and signals. See [the browser guide](../browser/README.md)
-for kernel integration.
+for kernel integration. The [SMP build](../multicore/README.md) shares this
+run loop, register adapter and page walker with a separate atomic RAM service.
 
 ## Build and test
 
@@ -31,7 +32,7 @@ so native tests can link without the Wasm flag.
 ## Calling convention
 
 Instantiate the module once and call `__wasm_call_ctors?.()` before first use.
-[The ABI adapter](abi.blood) needs four synchronous functions in module
+[The RAM service](ram.blood) needs four synchronous functions in module
 `env`. Reads take a u32 byte offset and return u32. Writes take an offset
 and a u32 value and return nothing. Use little-endian access to **kernel RAM**
 for `ram_read32`, `ram_write32`, `ram_read8` and `ram_write8`. A byte read

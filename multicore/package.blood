@@ -1,0 +1,11 @@
+Package {
+    name: "linuxcpu"
+    deps: [Dep { name: "arm64" }, Dep { name: "sv48" }]
+    caps: []
+    ffi: Ffi {
+        symbols: ["blood_run", "ram_read32", "ram_write32", "ram_read64",
+                  "ram_lock", "ram_unlock", "ram_load", "ram_commit",
+                  "ram_reserve", "ram_valid", "ram_invalidate"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

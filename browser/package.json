@@ -4,6 +4,8 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
+    "build:multicore": "node multicore-build.mjs",
+    "test:multicore": "node ../multicore/test.mjs",
     "images": "node distros.mjs",
     "start": "node serve.mjs",
     "test": "node test.mjs",

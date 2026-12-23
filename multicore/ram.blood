@@ -1,0 +1,98 @@
+namespace linuxcpu
+
+extern service Ram {
+    fn read32(address: u32) -> u32 = "ram_read32";
+    fn write32(address: u32, value: u32) = "ram_write32";
+    fn read64(address: u32) -> u64 = "ram_read64";
+    fn lock() = "ram_lock";
+    fn unlock() = "ram_unlock";
+    fn load(address: u32, width: u32) -> u64 = "ram_load";
+    fn commit(address: u32, width: u32, before: u64, after: u64) -> u32 = "ram_commit";
+    fn reserve(address: u32) = "ram_reserve";
+    fn valid(address: u32) -> u32 = "ram_valid";
+    fn invalidate(address: u32) = "ram_invalidate";
+}
+
+// Atomic PTE reads, including when another kernel CPU is repairing a mapping.
+priv fn read64(p: u32) -> u64 needs { Ram } { Ram.read64(p) }
+
+// Split ordinary unaligned or wide data into naturally aligned atomic lanes.
+// AArch64 atomic operations up to 64 bits always occupy exactly one lane.
+priv fn lane(p: u32, remaining: u64) -> u64 {
+    if remaining >= 8 && (p & 7) == 0 { return 8 }
+    if remaining >= 4 && (p & 3) == 0 { return 4 }
+    if remaining >= 2 && (p & 1) == 0 { return 2 }
+    1
+}
+
+// CAS and CASP report store access even when comparison fails. In that case
+// do not publish the unchanged scratch image over a concurrent kernel write.
+priv fn compare_matches(c: arm64.Cpu, word: u32, n: u64, low: u64, high: u64) -> bool {
+    let pair = (word & 0xbfa00000) == 0x08200000
+    if !pair && (word & 0x3fa00000) != 0x08a00000 { return true }
+    let rs = ((word >> 16) & 31).to_u64()
+    let expected = if rs == 31 { 0 } else { c.x[rs] }
+    if !pair { return low == (expected & (std.u64.MAX >> (64 - 8 * n))) }
+    let next = if rs == 30 { 0 } else { c.x[rs + 1] }
+    if n == 16 { return low == expected && high == next }
+    low == ((expected & 0xffffffff) | (next << 32))
+}
+
+priv fn access_ram(mut c: arm64.Cpu, word: u32, va: u64, access: u32, n: u64, first: u32, split: u64, second: u32) -> Option<Event> needs { Ram } {
+    let store = access == STORE
+    let exclusive = (word & 0x3f800000) == 0x08000000 && ((word & 0x00200000) == 0 || (word >> 30) >= 2)
+    let atomic = (word & 0x3f000000) == 0x08000000 || (word & 0x3f200c00) == 0x38200000
+    let perms: [u8; 64] = [3; 64]
+    let bytes: [u8; 64] = [0; 64]
+    let original: [u64; 64] = [0; 64]
+    Ram.lock()
+    while true {
+        let i: u64 = 0
+        while i < n {
+            let p = if i < split { first + i.to_u32() } else { second + (i - split).to_u32() }
+            let size = lane(p, n - i)
+            let value = Ram.load(p, size.to_u32())
+            original[i] = value
+            for j in 0..size { bytes[i + j] = (value >> (8 * j)).to_u8() }
+            i += size
+        }
+        // Another EL0 store (including same-value stores and aliases) breaks
+        // the reservation. Also check the value for Linux writes, e.g. futexes.
+        if exclusive && store && (Ram.valid(first) == 0 || c.exclusive_low != original[0] ||
+            (n == 16 && c.exclusive_high != original[8])) { c.clear_exclusive() }
+        let conditional = exclusive && store && c.exclusive_size != 0
+        let trial = c.clone()
+        if arm64.execute_word(mut trial, word, mut bytes, perms, va) != .Advanced {
+            Ram.unlock()
+            return .Some(fault(va, access))
+        }
+        let retry = false
+        if store && (!exclusive || conditional) && compare_matches(c, word, n, original[0], original[8]) {
+            i = 0
+            while i < n {
+                let p = if i < split { first + i.to_u32() } else { second + (i - split).to_u32() }
+                let size = lane(p, n - i)
+                let value: u64 = 0
+                for j in 0..size { value |= bytes[i + j].to_u64() << (8 * j) }
+                // Compare/exchange against concurrent kernel atomics. An
+                // ordinary store must publish even when its old bytes match.
+                let mode = if atomic && n <= 8 { size.to_u32() } else { size.to_u32() | 16 }
+                if Ram.commit(p, mode, original[i], value) == 0 {
+                    retry = true
+                    break
+                }
+                Ram.invalidate(p)
+                i += size
+            }
+        }
+        if retry {
+            if exclusive { c.clear_exclusive() }
+            continue
+        }
+        if exclusive && !store { Ram.reserve(first) }
+        c = trial
+        Ram.unlock()
+        return .None
+    }
+    .None
+}

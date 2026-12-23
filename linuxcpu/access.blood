@@ -1,0 +1,24 @@
+namespace linuxcpu
+
+priv fn access_ram(mut c: arm64.Cpu, word: u32, va: u64, access: u32, n: u64, first: u32, split: u64, second: u32) -> Option<Event> needs { Ram } {
+    let store = access == STORE
+    let bytes: [u8; 64] = [0; 64]
+    let perms: [u8; 64] = [0; 64]
+    for i in 0..n {
+        let p = if i < split { first + i.to_u32() } else { second + (i - split).to_u32() }
+        bytes[i] = Ram.read8(p).to_u8()
+        perms[i] = 3
+    }
+    let original = bytes
+    let result = arm64.execute_word(mut c, word, mut bytes, perms, va)
+    if result != .Advanced { return .Some(fault(va, access)) }
+    if store {
+        for i in 0..n {
+            if bytes[i] != original[i] {
+                let p = if i < split { first + i.to_u32() } else { second + (i - split).to_u32() }
+                Ram.write8(p, bytes[i].to_u32())
+            }
+        }
+    }
+    .None
+}

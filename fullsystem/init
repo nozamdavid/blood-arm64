@@ -1,0 +1,19 @@
+#!/bin/sh
+export PATH=/bin
+export HOME=/root
+export TERM=vt100
+export PS1='blood-arm64 # '
+
+echo 'Blood AArch64 Linux init'
+mount -t proc proc /proc || echo 'proc unavailable'
+mount -t sysfs sysfs /sys || echo 'sysfs unavailable'
+mount -t devtmpfs devtmpfs /dev || echo 'using static device nodes'
+
+# Linux starts PID 1 on /dev/console. Reopen PL011 for the interactive
+# shell if present, retaining the inherited console otherwise.
+if [ -c /dev/ttyAMA0 ]; then
+    exec </dev/ttyAMA0 >/dev/ttyAMA0 2>&1
+fi
+stty rows 24 cols 80
+echo 'Blood AArch64 Linux ready'
+exec /bin/busybox setsid -c /bin/sh -i

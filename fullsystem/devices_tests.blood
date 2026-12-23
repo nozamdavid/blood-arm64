@@ -1,0 +1,113 @@
+namespace fullsystem
+
+priv const DIST: u64 = 0x08000000
+priv const CPU_IF: u64 = 0x08010000
+priv const PL011: u64 = 0x09000000
+
+priv fn write_device(mut s: [u64], p: u64, x: u64) {
+    let _ = mmio(mut s, p, 4, true, x)
+}
+
+priv fn enable_gic(mut s: [u64]) {
+    write_device(mut s, DIST + 0x820, 0x01010101)
+    write_device(mut s, DIST + 0x104, 2)
+    write_device(mut s, DIST + 0x100, (1 << 27) | (1 << 30))
+    write_device(mut s, DIST + 0x420, 0xa0a0a0a0)
+    write_device(mut s, DIST + 0x418, 0xa0a0a0a0)
+    write_device(mut s, DIST + 0x41c, 0xa0a0a0a0)
+    write_device(mut s, DIST, 1)
+    write_device(mut s, CPU_IF, 1)
+    write_device(mut s, CPU_IF + 4, 0xf0)
+}
+
+test "GIC timer levels, masking, acknowledge and EOI" {
+    let s: [u64; 256] = [0; 256]
+    assert mmio(mut s, DIST + 4, 4, false, 0) == 1
+    assert mmio(mut s, DIST + 0x800, 4, false, 0) == 0x01010101
+    enable_gic(mut s)
+    assert !pending(s)
+    assert mmio(mut s, DIST + 0x104, 4, false, 0) == 2
+    assert mmio(mut s, DIST + 0x100, 4, false, 0) == 0x4800ffff
+    s[170] = 1 << 27
+    assert pending(s)
+    write_device(mut s, DIST + 0x180, 1 << 27)
+    assert !pending(s)
+    write_device(mut s, DIST + 0x100, 1 << 27)
+    assert pending(s)
+    assert mmio(mut s, CPU_IF + 12, 4, false, 0) == 27
+    assert !pending(s)
+    assert mmio(mut s, DIST + 0x300, 4, false, 0) == (1 << 27)
+    write_device(mut s, CPU_IF + 16, 27)
+    assert pending(s) // Input is still high.
+    s[170] = 0
+    assert !pending(s)
+    assert mmio(mut s, CPU_IF + 12, 4, false, 0) == 1023
+}
+
+test "GIC priorities, split deactivation and local software interrupts" {
+    let s: [u64; 256] = [0; 256]
+    enable_gic(mut s)
+    write_device(mut s, CPU_IF, 513) // EOImodeNS
+    write_device(mut s, CPU_IF + 4, 0xa0)
+    s[170] = (1 << 27) | (1 << 30)
+    assert !pending(s)
+    let _ = mmio(mut s, DIST + 0x41e, 1, true, 0x90)
+    assert mmio(mut s, DIST + 0x41c, 4, false, 0) == 0xa090a0a0
+    assert mmio(mut s, CPU_IF + 0x18, 4, false, 0) == 30
+    assert mmio(mut s, CPU_IF + 12, 4, false, 0) == 30
+    write_device(mut s, CPU_IF + 16, 30)
+    assert !pending(s)
+    write_device(mut s, CPU_IF + 0x1000, 30)
+    assert pending(s)
+    s[170] = 0
+    write_device(mut s, DIST + 0xf00, 0x02000003)
+    assert mmio(mut s, DIST + 0x200, 4, false, 0) == 8
+    assert mmio(mut s, CPU_IF + 12, 4, false, 0) == 3
+    assert mmio(mut s, DIST + 0x200, 4, false, 0) == 0
+}
+
+test "PL011 PrimeCell probe, polled output and receive interrupt on SPI 33" {
+    let s: [u64; 256] = [0; 256]
+    enable_gic(mut s)
+    let id: u64 = 0
+    for i in 0..8 {
+        id |= mmio(mut s, PL011 + 0xfe0 + 4 * i, 4, false, 0) << (8 * i)
+    }
+    assert id == 0xb105f00d00341011
+    assert mmio(mut s, PL011 + 0x18, 2, false, 0) == 0x97
+    write_device(mut s, PL011 + 0x38, 0x50)
+    for i in 0..256 {
+        s[171] = i + 1
+        assert mmio(mut s, PL011 + 0x18, 2, false, 0) == 0x87
+        assert pending(s)
+        assert mmio(mut s, CPU_IF + 12, 4, false, 0) == 33
+        assert !pending(s)
+        assert mmio(mut s, PL011 + 0x40, 2, false, 0) == 16
+        assert mmio(mut s, PL011, 2, false, 0) == i
+        assert s[171] == 0
+        write_device(mut s, CPU_IF + 16, 33)
+        assert !pending(s)
+        write_device(mut s, PL011, i)
+        assert s[172] == i + 1
+        s[172] = 0
+    }
+}
+
+test "receiver picks the highest-priority unmasked SGI with lower ID breaking ties" {
+    verify.property(seed: 2733, trials: 256) { mut t =>
+        let a = t.draw<u8>().to_u64() & 7
+        let b = (t.draw<u8>().to_u64() & 7) + 8
+        let pa = t.draw<u8>().to_u64() & 0xf0
+        let pb = t.draw<u8>().to_u64() & 0xf0
+        let limit = t.draw<u8>().to_u64() & 0xf0
+        let s: [u64; 256] = [0; 256]
+        enable_gic(mut s)
+        write_device(mut s, CPU_IF + 4, limit)
+        let _ = mmio(mut s, DIST + 0x400 + a, 1, true, pa)
+        let _ = mmio(mut s, DIST + 0x400 + b, 1, true, pb)
+        write_device(mut s, DIST + 0xf00, 0x02000000 | b)
+        write_device(mut s, DIST + 0xf00, 0x00010000 | a)
+        let expected = if pa >= limit && pb >= limit { 1023 } else if pa <= pb { a } else { b }
+        mmio(mut s, CPU_IF + 12, 4, false, 0) == expected
+    }
+}

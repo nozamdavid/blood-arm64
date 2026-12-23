@@ -7,7 +7,7 @@ mkdir -p build
 blood -V
 blood pkg fetch
 blood check
-blood lint arm64 example guest linuxcpu linuxcpu/sv48
+blood lint arm64 example guest linuxcpu linuxcpu/sv48 fullsystem
 blood test
 blood test --release
 blood run example.main

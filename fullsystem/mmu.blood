@@ -1,0 +1,138 @@
+namespace fullsystem
+
+priv const RAM: u64 = 0x40000000
+priv const BAD: u64 = std.u64.MAX
+
+priv fn read(ram: [u8], offset: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v |= ram[offset + i].to_u64() << (8 * i) }
+    v
+}
+
+priv fn flush(mut s: [u64]) {
+    for i in 256..512 { s[i] = 0 }
+}
+
+// 4 KiB granule, stage 1. Cache tags include access rights and EL.
+// TTBR writes and TLBI flush every cached translation.
+priv fn translate(mut s: [u64], ram: [u8], address: u64, access: u64) -> u64 {
+    walk(mut s, ram, address, access, user(s))
+}
+
+priv fn walk(mut s: [u64], ram: [u8], address: u64, access: u64, el0: bool) -> u64 {
+    if (s[SCTLR] & 1) == 0 { return address }
+    let lower = (address & 0x80000000000000) == 0
+    let va = if lower && (s[TCR] & (1 << 37)) != 0 { address & 0xffffffffffffff } else { address }
+    let tag = (va & 0xfffffffffffff000) | 8 | access | (if el0 { 4 } else { 0 })
+    let key = 256 + (((va >> 12) & 63) | (access << 6))
+    if s[key] == tag { return s[key + 256] | (va & 4095) }
+    let sz = if lower { s[TCR] & 63 } else { (s[TCR] >> 16) & 63 }
+    s[151] = 4
+    if sz < 16 || sz > 39 || ram.len() < 4096 { return BAD }
+    if (s[TCR] & (if lower { 1 << 7 } else { 1 << 23 })) != 0 { return BAD }
+    let granule = if lower { (s[TCR] >> 14) & 3 } else { (s[TCR] >> 30) & 3 }
+    if granule != (if lower { 0 } else { 2 }) { return BAD }
+    let bits = 64 - sz
+    if (if lower { va } else { ~va }) >> bits != 0 { return BAD }
+    let shift: u64 = if bits > 39 { 39 } else if bits > 30 { 30 } else { 21 }
+    let table = (if lower { s[TTBR0] } else { s[TTBR1] }) & 0xfffffffff000
+    let mask: u64 = (1 << (bits - shift)) - 1
+    let table_flags: u64 = 0
+    while true {
+        let level = (39 - shift) / 9
+        s[151] = 4 + level
+        if table < RAM || table - RAM > ram.len() - 4096 { return BAD }
+        let desc = read(ram, table - RAM + ((va >> shift) & mask) * 8, 8)
+        if (desc & 1) == 0 { return BAD }
+        table = desc & 0xfffffffff000
+        if (desc & 2) != 0 && shift > 12 {
+            // Accumulate APTable[1:0], UXNTable and PXNTable.
+            table_flags |= (desc >> 59) & 15
+            shift -= 9
+            mask = 511
+            continue
+        }
+        if shift == 39 || (shift == 12 && (desc & 2) == 0) { return BAD }
+        s[151] = 8 + level
+        if (desc & 0x400) == 0 { return BAD }
+        s[151] = 12 + level
+        let visible = (desc & 64) != 0 && (table_flags & 4) == 0
+        let writable = (desc & 128) == 0 && (table_flags & 8) == 0
+        if el0 && !visible { return BAD }
+        if access == 1 && !writable { return BAD }
+        if access == 2 {
+            let xn = ((desc >> 53) | table_flags) & 3
+            if (xn & (if el0 { 2 } else { 1 })) != 0 { return BAD }
+            if writable && ((!el0 && visible) || (s[SCTLR] & (1 << 19)) != 0) { return BAD }
+        }
+        let low: u64 = (1 << shift) - 1
+        let pa = (table & ~low) | (va & low)
+        s[key] = tag
+        s[key + 256] = pa & 0xfffffffff000
+        return pa
+    }
+    BAD
+}
+
+priv fn abort_access(mut c: arm64.Cpu, mut s: [u64], va: u64, access: u64) {
+    s[FAR] = va
+    let ec: u64 = if access == 2 { 0x20 } else { 0x24 }
+    if !user(s) { ec += 1 }
+    let syndrome = (ec << 26) | s[151] | (if access == 1 { 64 } else { 0 })
+    exception(mut c, mut s, syndrome, false)
+}
+
+priv fn transfer(mut c: arm64.Cpu, mut s: [u64], mut ram: [u8], w: u32, f: arm64.Fault) -> bool {
+    let store = f.access == .Store
+    let access: u64 = if store { 1 } else { 0 }
+    let va = f.address
+    if f.kind == .Alignment {
+        s[151] = 0x21
+        abort_access(mut c, mut s, va, access)
+        return true
+    }
+    let n = if (w & 0x3a000000) == 0x28000000 { f.width * 2 } else { f.width }
+    // LDTR/STTR use EL0 permissions even when issued at EL1.
+    let unprivileged = user(s) || (w & 0x3f200c00) == 0x38000800
+    let pa = walk(mut s, ram, va, access, unprivileged)
+    if pa == BAD {
+        abort_access(mut c, mut s, va, access)
+        return true
+    }
+    let split = 4096 - (va & 4095)
+    let next: u64 = 0
+    if split < n {
+        let second = va.wrapping_add(split)
+        next = walk(mut s, ram, second, access, unprivileged)
+        if next == BAD {
+            abort_access(mut c, mut s, second, access)
+            return true
+        }
+    }
+    let bytes: [u8; 64] = [0; 64]
+    let perms: [u8; 64] = [3; 64]
+    let io = pa < RAM || pa - RAM >= ram.len()
+    if io {
+        if n > 8 || split < n { return false }
+        if !store {
+            let v = mmio(mut s, pa, n, false, 0)
+            for i in 0..n { bytes[i] = (v >> (8 * i)).to_u8() }
+        }
+    } else {
+        if split < n && (next < RAM || next - RAM >= ram.len()) { return false }
+        for i in 0..n {
+            bytes[i] = ram[if i < split { pa - RAM + i } else { next - RAM + (i - split) }]
+        }
+    }
+    if arm64.execute_word(mut c, w, mut bytes[..n], perms[..n], va) != .Advanced { return false }
+    if store {
+        if io {
+            let _ = mmio(mut s, pa, n, true, read(bytes, 0, n))
+        } else {
+            for i in 0..n {
+                ram[if i < split { pa - RAM + i } else { next - RAM + (i - split) }] = bytes[i]
+            }
+        }
+    }
+    true
+}

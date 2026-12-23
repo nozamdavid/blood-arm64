@@ -1,0 +1,132 @@
+namespace fullsystem
+
+priv fn resume(s: [u64]) -> arm64.Cpu {
+    let c = arm64.Cpu.el0()
+    c.isa = 0
+    for i in 0..31 { c.x[i] = s[i] }
+    c.sp = s[31]
+    c.pc = s[32]
+    c.nzcv = s[33].to_u32()
+    for i in 0..64 { c.v[i] = s[34 + i] }
+    c.fpcr = s[98].to_u32()
+    c.fpsr = s[99].to_u32()
+    c.tpidr = s[100]
+    c.exclusive_size = s[102]
+    c.exclusive_address = s[103]
+    c.exclusive_low = s[104]
+    c.exclusive_high = s[105]
+    c
+}
+
+priv fn save(mut s: [u64], c: arm64.Cpu) {
+    for i in 0..31 { s[i] = c.x[i] }
+    s[31] = c.sp
+    s[32] = c.pc
+    s[33] = c.nzcv.to_u64()
+    for i in 0..64 { s[34 + i] = c.v[i] }
+    s[98] = c.fpcr.to_u64()
+    s[99] = c.fpsr.to_u64()
+    s[100] = c.tpidr
+    s[102] = c.exclusive_size
+    s[103] = c.exclusive_address
+    s[104] = c.exclusive_low
+    s[105] = c.exclusive_high
+}
+
+priv fn firmware(mut c: arm64.Cpu) -> u32 {
+    let fnid = c.x[0].to_u32()
+    if fnid == 0x84000008 || fnid == 0x84000009 { return 3 }
+    c.x[0] = if fnid == 0x84000000 { 2 } else { std.u64.MAX }
+    c.pc += 4
+    0
+}
+
+priv fn idle(mut s: [u64]) {
+    tick_timers(mut s)
+    if pending(s) { return }
+    let skip: u64 = FREQ / 100
+    for i in 0..2 {
+        let slot = PHYS + i * 2
+        let delta = s[slot + 1].wrapping_sub(s[TIME])
+        if (s[slot] & 3) == 1 && delta < skip { skip = delta }
+    }
+    s[TIME] += skip
+    if s[173] != 0 { s[174] = skip }
+}
+
+priv fn loop_cpu(mut c: arm64.Cpu, mut s: [u64], mut ram: [u8], budget: u64) -> u32 {
+    let empty: [u8; 0] = []
+    for i in 0..budget {
+        if s[172] != 0 { return 1 }
+        if (i & 31) == 0 || (s[PS] & 128) == 0 {
+            tick_timers(mut s)
+            if (s[PS] & 128) == 0 && pending(s) { exception(mut c, mut s, 0, true) }
+        }
+        s[TIME] += 1
+        s[106] += 1
+        if user(s) { s[156] += 1 }
+        let pc = c.pc
+        if pc == s[157] && s[157] != 0 { return 5 }
+        if (pc & 3) != 0 {
+            s[FAR] = pc
+            exception(mut c, mut s, 0x22 << 26, false)
+            continue
+        }
+        let pa = translate(mut s, ram, pc, 2)
+        if pa == BAD {
+            abort_access(mut c, mut s, pc, 2)
+            continue
+        }
+        if pa < RAM || pa - RAM > ram.len() - 4 { return 4 }
+        let w = read(ram, pa - RAM, 4).to_u32()
+        s[150] = w.to_u64()
+        if (w & 0xfe000000) == 0xd4000000 || w == 0xd69f03e0 {
+            if w == 0xd4000002 && !user(s) {
+                let status = firmware(mut c)
+                if status != 0 { return status }
+                continue
+            }
+            if w == 0xd503207f && !user(s) {
+                idle(mut s)
+                c.pc = pc.wrapping_add(4)
+                if s[174] != 0 { return 8 }
+                continue
+            }
+            if system(mut c, mut s, ram, w) { continue }
+        }
+        if user(s) && (s[CPACR] & 0x300000) != 0x300000 {
+            if (w & 0x0e000000) == 0x0e000000 || (w & 0x0e000000) == 0x0c000000 ||
+                (w & 0xffdfffc0) == 0xd51b4400 {
+                exception(mut c, mut s, 7 << 26, false)
+                continue
+            }
+        }
+        c.instruction_tbi = (s[TCR] & (1 << 37)) != 0
+        match arm64.execute_word(mut c, w, mut empty, [], 0) {
+            .Advanced => (),
+            .Syscall { imm } => {
+                s[153] += 1
+                exception(mut c, mut s, (0x15 << 26) | imm.to_u64(), false)
+            },
+            .Breakpoint { imm } => exception(mut c, mut s, (0x3c << 26) | imm.to_u64(), false),
+            .Faulted { fault } => {
+                if !transfer(mut c, mut s, mut ram, w, fault) { return 6 }
+            },
+            .Unsupported { .. } | .InvalidMap => {
+                if !user(s) { return 2 }
+                exception(mut c, mut s, 0, false)
+            },
+        }
+    }
+    if s[172] != 0 { 1 } else { 0 }
+}
+
+@export("board_run")
+pub fn board_run(mut s: [u64], mut ram: [u8], budget: u32) -> u32 {
+    if s.len() != 768 || ram.len() != 0x8000000 { return 7 }
+    s[174] = 0
+    let c = resume(s)
+    let status = loop_cpu(mut c, mut s, mut ram, budget.to_u64())
+    save(mut s, c)
+    status
+}

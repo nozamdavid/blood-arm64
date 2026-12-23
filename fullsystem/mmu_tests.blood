@@ -1,0 +1,150 @@
+namespace fullsystem
+
+priv fn put(mut ram: [u8], offset: u64, value: u64) {
+    for i in 0..8 { ram[offset + i] = (value >> (i * 8)).to_u8() }
+}
+
+priv fn tables(mut s: [u64], mut ram: [u8]) {
+    s[PS] = 5
+    s[SCTLR] = 1
+    s[TCR] = 16 | (16 << 16) | (2 << 30)
+    s[TTBR0] = RAM
+    s[TTBR1] = RAM
+    for level in 0..3 { put(mut ram, level * 4096, RAM + (level + 1) * 4096 + 3) }
+    put(mut ram, 12288, RAM + 0x4403)
+}
+
+// Full four-level walk with a fixed descriptor chain, changing leaf and
+// table permissions. Each action starts with a cold translation cache.
+priv const WALK_CASES: u64 = 6144
+
+@derive(Copy, Eq, Hash)
+priv struct Probe {
+    priv key: u64,
+    priv result: u64,
+    priv code: u64,
+}
+
+@derive(Copy)
+priv struct WalkModel {}
+
+impl verify.Named<u64> for WalkModel {
+    fn action_name(_m: Self, key: u64) -> str { "translate $key" }
+}
+
+impl verify.Model<Probe, u64> for WalkModel {
+    fn init(_m: Self, mut out: Vec<Probe>) {
+        out.push(Probe { key: WALK_CASES, result: 0, code: 0 })
+    }
+    fn actions(_m: Self, p: Probe, mut out: Vec<u64>) {
+        if p.key == WALK_CASES {
+            for i in 0..WALK_CASES { out.push(i) }
+        }
+    }
+
+    fn step(_m: Self, _p: Probe, key: u64) -> Option<Probe> {
+        let s: [u64; 768] = [0; 768]
+        let ram: [u8; 16384] = [0; 16384]
+        tables(mut s, mut ram)
+        if (key & 32) != 0 { s[SCTLR] |= 1 << 19 }
+        if (key & 64) != 0 { s[PS] = 0 }
+        let leaf = RAM + 0x4003 | ((key & 3) << 6) | ((key & 4) << 8) | ((key & 24) << 50)
+        put(mut ram, 12288, leaf)
+        put(mut ram, 4096, RAM + 8195 | (((key >> 7) & 15) << 59))
+        let result = translate(mut s, ram, 0xabc, key >> 11)
+        .Some(Probe { key, result, code: if result == BAD { s[151] } else { 0 } })
+    }
+
+    fn check(_m: Self, p: Probe, mut broken: Vec<verify.FailureId>) {
+        if p.key == WALK_CASES { return }
+        let k = p.key
+        let unpriv = k / 64 % 2 == 1
+        let visible = k % 2 == 1 && k / 512 % 2 == 0
+        let ro = k / 2 % 2 == 1 || k / 1024 % 2 == 1
+        let access_flag = k / 4 % 2 == 1
+        let wxn = k / 32 % 2 == 1
+        let nx = if unpriv { k / 16 % 2 == 1 || k / 256 % 2 == 1 }
+            else { k / 8 % 2 == 1 || k / 128 % 2 == 1 || (visible && !ro) }
+        let permitted = (!unpriv || visible) && match k / 2048 {
+            0 => true,
+            1 => !ro,
+            _ => !nx && (!wxn || ro),
+        }
+        let code: u64 = if !access_flag { 11 } else if !permitted { 15 } else { 0 }
+        if p.code != code || p.result != (if code == 0 { 0x40004abc } else { BAD }) {
+            broken.push(verify.FailureId.invariant("stage1", .Custom("walk $k")))
+        }
+    }
+}
+
+test "EL1 stage-1 permissions and abort codes across EL, AP, AF, execute and table restrictions" {
+    let proof = verify.spec<WalkModel, Probe, u64>(WalkModel {}).try_explore(.{ name: "stage1" })
+    proof.verdict.assert_proved()
+    if proof.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert edges == WALK_CASES
+        assert states == WALK_CASES + 1
+    } else {
+        assert false
+    }
+}
+
+test "EL1 cached translations distinguish EL and access, honor TLBI, blocks and TBI0" {
+    let s: [u64; 768] = [0; 768]
+    let ram: [u8; 16384] = [0; 16384]
+    tables(mut s, mut ram)
+    let c = arm64.Cpu.el0()
+    assert translate(mut s, ram, 42, 0) == RAM + 0x402a
+    s[PS] = 0
+    assert translate(mut s, ram, 42, 0) == BAD
+    assert s[151] == 15
+    s[PS] = 5
+    put(mut ram, 12288, RAM + 0x5483)
+    assert translate(mut s, ram, 42, 0) == RAM + 0x402a
+    assert translate(mut s, ram, 42, 1) == BAD
+    assert system(mut c, mut s, ram, 0xd508871f) // TLBI VMALLE1
+    assert translate(mut s, ram, 42, 0) == RAM + 0x502a
+    assert translate(mut s, ram, 0xab0000000000002a, 0) == BAD
+    s[TCR] |= 1 << 37
+    assert translate(mut s, ram, 0xab0000000000002a, 0) == RAM + 0x502a
+    assert translate(mut s, ram, 0x000100000000002a, 0) == BAD
+    put(mut ram, 8192, RAM + 0x200401)
+    flush(mut s)
+    assert translate(mut s, ram, 0x10abcd, 0) == RAM + 0x30abcd
+    put(mut ram, 4096, RAM + 0x401)
+    flush(mut s)
+    assert translate(mut s, ram, 0xffff000012345678, 0) == RAM + 0x12345678
+    s[TTBR1] = RAM + 0x800000
+    flush(mut s)
+    assert translate(mut s, ram, 0xffff000012345678, 0) == BAD
+    assert s[151] == 4
+}
+
+test "a second-page write denial aborts STP before either element or post-index changes" {
+    let s: [u64; 768] = [0; 768]
+    let ram: [u8; 24576] = [0; 24576]
+    tables(mut s, mut ram)
+    put(mut ram, 12296, RAM + 0x5483)
+    let c = arm64.Cpu.el0()
+    c.x[0] = 42
+    c.x[1] = 43
+    c.x[2] = 4088
+    c.pc = 256
+    s[VBAR] = 0x8000
+    let f = arm64.Fault { address: 4088, width: 8, access: .Store, kind: .Bounds }
+    assert transfer(mut c, mut s, mut ram, 0xa8810440, f)
+    assert c.pc == 0x8200
+    assert s[ESR] == 0x9600004f
+    assert s[FAR] == 4096
+    assert s[ELR] == 256
+    assert c.x[2] == 4088
+    assert read(ram, 20472, 8) == 0
+    assert read(ram, 20480, 8) == 0
+    put(mut ram, 12296, RAM + 0x5403)
+    flush(mut s)
+    assert system(mut c, mut s, ram, 0xd69f03e0)
+    assert transfer(mut c, mut s, mut ram, 0xa8810440, f)
+    assert c.pc == 260
+    assert c.x[2] == 4104
+    assert read(ram, 20472, 8) == 42
+    assert read(ram, 20480, 8) == 43
+}

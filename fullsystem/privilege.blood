@@ -1,0 +1,160 @@
+namespace fullsystem
+
+priv const PS: u64 = 110
+priv const SP0: u64 = 111
+priv const SP1: u64 = 112
+priv const SCTLR: u64 = 113
+priv const TCR: u64 = 114
+priv const TTBR0: u64 = 115
+priv const TTBR1: u64 = 116
+priv const MAIR: u64 = 117
+priv const VBAR: u64 = 118
+priv const ELR: u64 = 119
+priv const SPSR: u64 = 120
+priv const ESR: u64 = 121
+priv const FAR: u64 = 122
+priv const CPACR: u64 = 123
+priv const TLS1: u64 = 124
+priv const TLSRO: u64 = 125
+priv const PAR: u64 = 126
+priv const CNTKCTL: u64 = 127
+priv const TIME: u64 = 136
+priv const PHYS: u64 = 137
+priv const VIRT: u64 = 139
+priv const FREQ: u64 = 50000000
+
+priv fn user(s: [u64]) -> bool { (s[PS] & 12) == 0 }
+
+priv fn switch_ps(mut c: arm64.Cpu, mut s: [u64], value: u64) {
+    s[SP0 + (s[PS] & 1)] = c.sp
+    s[PS] = value & 0x3cf
+    c.sp = s[SP0 + (value & 1)]
+}
+
+priv fn exception(mut c: arm64.Cpu, mut s: [u64], syndrome: u64, irq: bool) {
+    let vector: u64 = if user(s) { 0x400 } else if (s[PS] & 1) != 0 { 0x200 } else { 0 }
+    s[SPSR] = s[PS] | c.nzcv.to_u64()
+    s[ELR] = c.pc
+    if !irq { s[ESR] = syndrome | 0x2000000 }
+    switch_ps(mut c, mut s, 0x3c5)
+    c.pc = (s[VBAR] & 0xfffffffffffff800) | vector | (if irq { 0x80 } else { 0 })
+    c.clear_exclusive()
+    s[154] += 1
+    if irq { s[155] += 1 }
+}
+
+priv fn timer_ctl(s: [u64], slot: u64) -> u64 {
+    let ctl = s[slot]
+    if (ctl & 1) != 0 && s[TIME].wrapping_sub(s[slot + 1]).to_i64() >= 0 { ctl | 4 } else { ctl }
+}
+
+priv fn tick_timers(mut s: [u64]) {
+    s[170] = 0
+    if timer_ctl(s, PHYS) == 5 { s[170] |= 1 << 30 }
+    if timer_ctl(s, VIRT) == 5 { s[170] |= 1 << 27 }
+}
+
+priv fn bank(op: u32) -> u64 {
+    match op {
+        0xd5181000 => SCTLR, 0xd5181040 => CPACR,
+        0xd5182000 => TTBR0, 0xd5182020 => TTBR1, 0xd5182040 => TCR,
+        0xd5184000 => SPSR, 0xd5184020 => ELR, 0xd5184100 => SP0,
+        0xd5185200 => ESR, 0xd5186000 => FAR, 0xd5187400 => PAR,
+        0xd518a200 => MAIR, 0xd518c000 => VBAR, 0xd518d080 => TLS1,
+        0xd51bd060 => TLSRO, 0xd518e100 => CNTKCTL, 0xd5100240 => 128,
+        0xd51be240 => PHYS + 1, 0xd51be340 => VIRT + 1,
+        _ => 0,
+    }
+}
+
+priv fn read_sys(s: [u64], op: u32) -> Option<u64> {
+    let index = bank(op)
+    if index != 0 { return .Some(s[index]) }
+    match op {
+        0xd5180000 => .Some(0x410fd034), // Cortex-A53, revision 4
+        0xd51800a0 => .Some(0x80000000),
+        0xd5180400 => .Some(0x11), // A64 EL0 and EL1, FP and AdvSIMD
+        0xd5180500 => .Some(0x10305006),
+        0xd5180700 => .Some(0x0000000000ff0005), // 48-bit PA, 4 KiB
+        0xd5184240 => .Some(s[PS] & 12),
+        0xd5184200 => .Some(s[PS] & 1),
+        0xd51b4220 => .Some(s[PS] & 0x3c0),
+        0xd51b0020 => .Some(0x84448004),
+        0xd51b00e0 => .Some(4),
+        0xd5190020 => .Some(0x0a200023),
+        0xd51be000 => .Some(FREQ),
+        0xd51be020 | 0xd51be040 => .Some(s[TIME]),
+        0xd51be220 => .Some(timer_ctl(s, PHYS)),
+        0xd51be320 => .Some(timer_ctl(s, VIRT)),
+        0xd51be200 => .Some(s[PHYS + 1].wrapping_sub(s[TIME]) & 0xffffffff),
+        0xd51be300 => .Some(s[VIRT + 1].wrapping_sub(s[TIME]) & 0xffffffff),
+        _ => if (op & 0xfffff000) == 0xd5180000 { .Some(0) } else { .None },
+    }
+}
+
+priv fn write_sys(mut s: [u64], op: u32, value: u64) -> bool {
+    let index = bank(op)
+    if index != 0 {
+        s[index] = value
+        if index >= SCTLR && index <= TTBR1 { flush(mut s) }
+        return true
+    }
+    match op {
+        0xd51b4220 => s[PS] = (s[PS] & 15) | (value & 0x3c0),
+        0xd51be220 => s[PHYS] = value & 3,
+        0xd51be320 => s[VIRT] = value & 3,
+        0xd51be200 => s[PHYS + 1] = s[TIME].wrapping_add(value.to_i32().to_u64()),
+        0xd51be300 => s[VIRT + 1] = s[TIME].wrapping_add(value.to_i32().to_u64()),
+        0xd5101080 | 0xd5101380 | 0xd51b9e00 | 0xd51bd260 => (),
+        _ => return false,
+    }
+    true
+}
+
+// Return true for a completed EL1 operation, false to use the EL0 decoder.
+priv fn system(mut c: arm64.Cpu, mut s: [u64], ram: [u8], w: u32) -> bool {
+    let rt = (w & 31).to_u64()
+    let op = w & 0xffdfffe0
+    let value = if rt == 31 { 0 } else { c.x[rt] }
+    if w == 0xd69f03e0 && !user(s) {
+        let saved = s[SPSR]
+        switch_ps(mut c, mut s, saved)
+        c.nzcv = saved.to_u32() & 0xf0000000
+        c.pc = s[ELR]
+        c.clear_exclusive()
+        return true
+    }
+    if user(s) && op != 0xd51bd060 && op != 0xd51be000 && op != 0xd51be040 && op != 0xd51be020 {
+        return false
+    }
+    if (w & 0xfffff0df) == 0xd50340df {
+        let bits = ((w >> 8) & 15).to_u64() << 6
+        if (w & 32) == 0 { s[PS] |= bits } else { s[PS] &= ~bits }
+    } else if (w & 0xfffffeff) == 0xd50040bf {
+        let ps = (s[PS] & 0x3ce) | ((w >> 8) & 1).to_u64()
+        switch_ps(mut c, mut s, ps)
+    } else if (w & 0xfff80000) == 0xd5080000 {
+        // The modeled TLBI forms conservatively drop all local translations.
+        // Code is fetched from coherent memory. DC ZVA still goes to transfer.
+        match op {
+            0xd5088300 | 0xd5088320 | 0xd5088340 | 0xd5088360 |
+            0xd50883a0 | 0xd50883e0 | 0xd5088700 | 0xd5088720 |
+            0xd5088740 | 0xd5088760 | 0xd50887a0 | 0xd50887e0 => flush(mut s),
+            0xd5087800 | 0xd5087820 | 0xd5087840 | 0xd5087860 => {
+                let access: u64 = if (w & 32) != 0 { 1 } else { 0 }
+                let pa = walk(mut s, ram, value, access, (w & 64) != 0)
+                s[PAR] = if pa == BAD { 1 | (s[151] << 1) } else { (pa & 0xfffffffff000) | 0xff00000000000000 }
+            },
+            0xd5087100 | 0xd5087500 | 0xd5087620 | 0xd50b7520 |
+            0xd50b7a20 | 0xd50b7b20 | 0xd50b7e20 => (),
+            _ => return false,
+        }
+    } else if (w & 0xffd00000) == 0xd5100000 {
+        if (w & 0x200000) != 0 {
+            let .Some(v) = read_sys(s, op) else { return false }
+            if rt != 31 { c.x[rt] = v }
+        } else if user(s) || !write_sys(mut s, op, value) { return false }
+    } else { return false }
+    c.pc = c.pc.wrapping_add(4)
+    true
+}

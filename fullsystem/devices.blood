@@ -1,0 +1,156 @@
+namespace fullsystem
+
+// Single CPU, 64 interrupt IDs. Each of the three IRQ bitmaps spans
+// both 32-bit distributor banks. Keep live input levels separate from
+// software-pended interrupts so a deasserted timer cannot stick.
+priv const GICD_CTLR: u64 = 180
+priv const GICC_CTLR: u64 = 181
+priv const GICC_PMR: u64 = 182
+priv const ENABLED: u64 = 183
+priv const LATCHED: u64 = 184
+priv const ACTIVE: u64 = 185
+priv const CONFIG: u64 = 186
+priv const PRIORITY: u64 = 190
+priv const TARGET: u64 = 206
+priv const UART: u64 = 214
+
+priv fn uart_raw(s: [u64]) -> u64 {
+    // TX leaves the device immediately. RX is a one-byte FIFO.
+    if s[171] == 0 { 0x20 } else { 0x30 }
+}
+
+priv fn uart_access(mut s: [u64], offset: u64, store: bool, value: u64) -> u64 {
+    if offset == 0 {
+        if store {
+            s[172] = (value & 255) + 1
+        } else if s[171] != 0 {
+            let ch = s[171] - 1
+            s[171] = 0
+            return ch
+        }
+        return 0
+    }
+    if offset >= 0xfe0 && offset < 0x1000 {
+        // PrimeCell PL011 peripheral ID (rev 3) and AMBA component ID.
+        let id: [u64; 8] = [0x11, 0x10, 0x34, 0, 0x0d, 0xf0, 5, 0xb1]
+        return id[(offset - 0xfe0) / 4]
+    }
+    match offset {
+        0x18 => if s[171] == 0 { 0x97 } else { 0x87 }, // TXFE, RXFE, modem lines
+        0x3c => uart_raw(s),
+        0x40 => uart_raw(s) & s[UART + 14],
+        0x24 | 0x28 | 0x2c | 0x30 | 0x34 | 0x38 | 0x48 => {
+            let slot = UART + offset / 4
+            if store { s[slot] = value }
+            s[slot]
+        },
+        _ => 0,
+    }
+}
+
+priv fn requests(s: [u64]) -> u64 {
+    let mask = s[LATCHED] | s[170]
+    if (uart_raw(s) & s[UART + 14]) != 0 { mask |= 1 << 33 }
+    mask
+}
+
+priv fn highest_irq(s: [u64]) -> u64 {
+    if (s[GICD_CTLR] & s[GICC_CTLR] & 1) == 0 { return 1023 }
+    let mask = requests(s) & (s[ENABLED] | 0xffff) & (s[ACTIVE] ^ std.u64.MAX)
+    if mask == 0 { return 1023 }
+    let priority = s[GICC_PMR] & 255
+    let best: u64 = 1023
+    for id in 0..64 {
+        if (mask & (1 << id)) == 0 { continue }
+        let shift = (id % 4) * 8
+        if id >= 32 && ((s[TARGET + id / 4 - 8] >> shift) & 1) == 0 { continue }
+        let p = (s[PRIORITY + id / 4] >> shift) & 255
+        if p < priority {
+            best = id
+            priority = p
+        }
+    }
+    best
+}
+
+priv fn pending(s: [u64]) -> bool { highest_irq(s) != 1023 }
+
+priv fn cpu_interface(mut s: [u64], offset: u64, store: bool, value: u64) -> u64 {
+    match offset {
+        0 | 4 => {
+            let slot = GICC_CTLR + offset / 4
+            if store { s[slot] = value }
+            s[slot]
+        },
+        0x0c | 0x18 => {
+            let id = highest_irq(s)
+            if !store && offset == 0x0c && id < 64 {
+                s[LATCHED] &= std.u64.MAX ^ (1 << id)
+                s[ACTIVE] |= 1 << id
+            }
+            id
+        },
+        0x10 | 0x1000 => {
+            let id = value & 1023
+            if store && id < 64 && (offset == 0x1000 || (s[GICC_CTLR] & 512) == 0) {
+                s[ACTIVE] &= std.u64.MAX ^ (1 << id)
+            }
+            0
+        },
+        0x14 => 255,
+        0xfc => 0x0202043b,
+        _ => 0,
+    }
+}
+
+priv fn distributor(mut s: [u64], off: u64, mask: u64, store: bool, bits: u64) -> u64 {
+    if off == 0 {
+        if store { s[GICD_CTLR] = bits }
+        return s[GICD_CTLR]
+    }
+    if off == 4 { return 1 } // two banks of 32 IRQs, one CPU interface
+    if off == 8 { return 0x0200043b }
+    if off >= 0x100 && off < 0x400 && (off & 127) < 8 {
+        let slot = ENABLED + off / 256 - 1
+        let shift = (off & 4) * 8
+        if store {
+            if (off & 128) == 0 { s[slot] |= bits << shift }
+            else { s[slot] &= std.u64.MAX ^ (bits << shift) }
+        }
+        let bitmap = match slot {
+            ENABLED => s[ENABLED] | 0xffff,
+            LATCHED => requests(s),
+            _ => s[ACTIVE],
+        }
+        return bitmap >> shift
+    }
+    if off == 0xf00 && store {
+        let filter = (bits >> 24) & 3
+        if filter == 2 || (filter == 0 && (bits & 0x10000) != 0) {
+            s[LATCHED] |= 1 << (bits & 15)
+        }
+        return 0
+    }
+    if off >= 0x800 && off < 0x820 { return 0x01010101 }
+    if off == 0xc00 { return 0xaaaaaaaa }
+    let slot = if off >= 0x400 && off < 0x440 { PRIORITY + (off - 0x400) / 4 }
+        else if off >= 0x820 && off < 0x840 { TARGET + (off - 0x820) / 4 }
+        else if off >= 0xc04 && off < 0xc10 { CONFIG + (off - 0xc00) / 4 }
+        else { return 0 }
+    if store { s[slot] = (s[slot] & (std.u64.MAX ^ mask)) | bits }
+    s[slot]
+}
+
+priv fn mmio(mut s: [u64], address: u64, width: u64, store: bool, value: u64) -> u64 {
+    let shift = (address & 3) * 8
+    let mask: u64 = if width == 1 { 255 } else if width == 2 { 65535 } else { 0xffffffff }
+    let offset = address & 0xfffc
+    let bits = (value & mask) << shift
+    let result = match address >> 16 {
+        0x800 => distributor(mut s, offset, mask << shift, store, bits),
+        0x801 => cpu_interface(mut s, offset, store, bits),
+        0x900 => uart_access(mut s, offset, store, bits),
+        _ => 0,
+    }
+    (result >> shift) & mask
+}

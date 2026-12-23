@@ -69,7 +69,7 @@ export LD_LIBRARY_PATH="$tools/llvm/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:
 export BLOOD_LLVM_BIN="$tools/llvm/usr/lib/llvm-21/bin"
 cat >"$tools/blood/clang" <<'DRIVER'
 #!/bin/sh
-exec "$BLOOD_LLVM_BIN/clang" "-B$BLOOD_LLVM_BIN" "$@" "--ld-path=$BLOOD_LLVM_BIN/ld.lld" -Qunused-arguments
+exec "$BLOOD_LLVM_BIN/clang" "-B$BLOOD_LLVM_BIN" "--ld-path=$BLOOD_LLVM_BIN/ld.lld" -Qunused-arguments "$@"
 DRIVER
 chmod +x "$tools/blood/clang"
 export BLOOD_CC="$tools/blood/clang" BLOOD_RELEASE_CC="$tools/blood/clang" BLOOD_DEV_CC="$tools/blood/clang"

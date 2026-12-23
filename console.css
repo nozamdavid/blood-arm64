@@ -1,0 +1,48 @@
+* { box-sizing: border-box }
+body {
+  margin: 0 auto; max-width: 1440px; padding: 0 clamp(12px, 3vw, 44px);
+  height: 100dvh; min-height: 340px; display: flex; flex-direction: column;
+  background: #f2f1eb; color: #242623; font: 14px system-ui, sans-serif;
+}
+header, footer, .tools, h1 { display: flex; align-items: center }
+header, footer { gap: 20px; padding: clamp(12px, 2.7vh, 26px) 0 }
+h1 { margin: 0 auto 0 0; font-size: 21px; letter-spacing: -.8px; gap: 10px }
+svg { width: 30px; color: #df3b1a }
+button, select { font: inherit; cursor: pointer; border: 1px solid #c9cac3; border-radius: 6px; background: transparent; padding: 6px 12px; color: inherit }
+button:enabled:hover, select:enabled:hover { background: #fff }
+button:focus-visible { outline: 2px solid #d83a10 }
+button:disabled { opacity: .48; cursor: wait }
+#state { display: flex; align-items: center; gap: 8px; font-size: 13px }
+#state:before { content: ""; width: 8px; height: 8px; border-radius: 100%; background: #d78a1c }
+#state[data-ready=true]:before { background: #228552 }
+main { min-height: 0; flex: 1; background: #16191b; border-radius: 10px; display: flex; flex-direction: column; overflow: hidden }
+#terminal { margin: clamp(11px, 2.2vw, 26px); overflow: hidden; flex: 1; min-height: 0 }
+.tools { border-top: 1px solid #34383b; padding: 12px 18px; color: #e2e4df; gap: 8px; overflow-x: auto; font-size: 13px; white-space: nowrap }
+.tools strong { color: #a7afac; font-weight: 500; margin-right: 5px }
+.tools button { border-color: #44494d }
+.tools button:enabled:hover { background: #34383b }
+.tools button:last-child { margin-left: auto }
+footer { flex-wrap: wrap; color: #555955; font-size: 13px; row-gap: 6px }
+footer span:last-child { margin-left: auto }
+output { font-family: ui-monospace, monospace; color: #141615 }
+@media (max-width: 650px) {
+  header, footer { gap: 8px; font-size: 12px }
+  footer span:first-child, .tools strong { display: none }
+  footer span:last-child { width: 100% }
+  h1 { font-size: 16px; gap: 5px }
+  svg { width: 22px }
+  .tools { padding: 9px }
+  button { padding: 6px 8px }
+}
+
+#warning { padding: 8px 0 16px; color: #962706 }
+#machine { max-width: 39vw }
+@media (max-width: 650px) {
+  header { flex-wrap: wrap }
+  #machine { order: 4; width: 100%; max-width: none }
+}
+a { color: inherit; text-underline-offset: 3px }
+#screen:not([hidden]) { display: grid; flex: 1; min-height: 0; place-items: center; container-type: size }
+#desktop { width: min(100cqw, 133.333cqh); height: auto; outline: none; touch-action: none }
+#desktop:focus-visible { outline: 1px solid #66e8d1; outline-offset: -1px }
+#desktop, #terminal { overscroll-behavior: contain }

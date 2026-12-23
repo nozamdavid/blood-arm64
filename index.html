@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-arm64 · Linux console</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./xterm.css">
+  <link rel="stylesheet" href="./console.css">
+</head>
+<body>
+  <header>
+    <h1><svg aria-hidden="true" viewBox="0 0 32 32"><path fill="currentColor" d="M3 5h9l9 11-9 11H3l9-11zm17 17h10v5H16z"/></svg>blood-arm64</h1>
+    <select id="machine" aria-label="Linux system" disabled></select>
+    <span id="state" role="status">Booting Linux</span>
+    <button id="restart" title="Discard this machine and start again">Restart</button>
+  </header>
+  <main>
+    <section aria-label="Linux console" id="terminal"></section>
+    <div id="screen" hidden>
+      <canvas id="desktop" tabindex="0" aria-label="Linux desktop" width="1024" height="768"></canvas>
+    </div>
+    <div class="tools">
+      <button data-key="12" hidden>Applications</button>
+      <button data-key="20" hidden>Terminal</button>
+      <button data-key="6" hidden>Files</button>
+      <strong>Run</strong>
+      <button data-command="uname -a">Kernel</button>
+      <button data-command="cat /proc/cpuinfo">CPU</button>
+      <button data-command="free -m">Memory</button>
+      <button id="net-test" data-command="wget -qO- http://vm.local/">Network</button>
+      <button data-command="ls -la /">Files</button>
+      <button id="save" hidden disabled>Save snapshot</button>
+      <button id="restore" hidden disabled>Resume snapshot</button>
+      <button id="halt" data-command="poweroff">Power off</button>
+    </div>
+  </main>
+  <footer>
+    <span><a href="https://github.com/nozamdavid/blood-arm64" target="_blank" rel="noopener">Source</a>
+      · <a href="https://github.com/nozamdavid/blood-arm64/releases" target="_blank" rel="noopener">Releases &amp; notices</a></span>
+    <span><output id="blood">0</output> <span id="units">instructions</span></span>
+    <span><output id="syscalls">0</output> syscalls</span>
+    <span><output id="faults">0</output> <span id="events">page faults</span></span>
+    <span id="config"></span>
+  </footer>
+  <div id="warning" role="alert" hidden></div>
+  <script type="module" src="./console.mjs"></script>
+</body>
+</html>

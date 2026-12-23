@@ -8,7 +8,14 @@ import { fileURLToPath } from "node:url";
 import { imagePath, verifiedImages } from "./distros.mjs";
 
 const root = fileURLToPath(new URL("../build/browser/blood/", import.meta.url));
+const standalone = fileURLToPath(new URL("../build/browser/board/", import.meta.url));
 const multi = fileURLToPath(new URL("../build/multicore/runtime/", import.meta.url));
+const boardFiles = new Map(["board.wasm", "Image", "board.dtb", "initramfs.cpio", "host.mjs"].map(name => [
+  "/fullsystem/" + name, fileURLToPath(new URL(name === "host.mjs" ? "../fullsystem/" + name : "../build/fullsystem/" + name, import.meta.url))
+]));
+for (const name of ["COPYING", "GPL-2.0", "Linux-syscall-note", "busybox-copyright"]) {
+  boardFiles.set("/fullsystem/notices/" + name, fileURLToPath(new URL("../build/fullsystem/notices/" + name, import.meta.url)));
+}
 const types = { ".wasm": "application/wasm", ".mjs": "text/javascript", ".js": "text/javascript", ".css": "text/css", ".html": "text/html" };
 const mirrors = new Map([["dl-cdn.alpinelinux.org", "/alpine/"], ["deb.debian.org", "/debian/"], ["security.debian.org", "/debian-security/"]]);
 
@@ -61,7 +68,13 @@ export async function makeServer() {
       const path = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
       if (path === "/machines.json") {
         const smp = existsSync(multi + "client.mjs");
-        return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ distros, smp }));
+        const board = [...boardFiles.values()].every(file => existsSync(file));
+        return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ distros, smp, board }));
+      }
+      if (boardFiles.has(path)) {
+        const bytes = await readFile(boardFiles.get(path));
+        res.writeHead(200, { "Content-Type": types[extname(path)] ?? "application/octet-stream" });
+        return res.end(bytes);
       }
       const image = /^\/images\/(alpine|debian)\.erofs$/.exec(path)?.[1];
       if (image && distros[image]) return await disk(req, res, image, distros[image]);
@@ -71,10 +84,15 @@ export async function makeServer() {
         try { return await mirror(req, res, proxy[1], proxy[2]); }
         catch { if (!res.headersSent) res.writeHead(502); return res.end(); }
       }
-      const smp = path.startsWith("/multicore/");
-      const base = smp ? multi : root;
-      const file = resolve(base, "." + (smp ? path.slice(10) : path === "/" ? "/index.html" : path));
-      const type = file.startsWith(root + "notices" + sep) ? "text/plain" : types[extname(file)];
+      const prefix = ["/multicore/", "/board/"].find(prefix => path.startsWith(prefix));
+      const base = prefix === "/multicore/" ? multi : prefix === "/board/" ? standalone : root;
+      const name = path.slice(prefix?.length ?? 1) || "index.html";
+      const file = resolve(base, name);
+      let type = file.startsWith(base + "notices" + sep) ? "text/plain" : types[extname(file)];
+      if (base === standalone) {
+        if (name === "machines.json") type = "application/json";
+        if (["fullsystem/Image", "fullsystem/board.dtb", "fullsystem/initramfs.cpio"].includes(name)) type = "application/octet-stream";
+      }
       if (!type || !file.startsWith(base) || path.includes(sep + ".")) throw Error();
       const bytes = await readFile(file);
       res.writeHead(200, { "Content-Type": type });

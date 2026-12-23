@@ -1,30 +1,46 @@
 # Linux console in a browser
 
-This boots unkernel's WebAssembly Linux kernel and BusyBox initramfs locally.
-Blood is the only AArch64 execution engine. The kernel is unkernel's Linux
-port compiled to Wasm. All ARM64 userspace code, including init, BusyBox
-and additional ELFs, runs on the [Blood CPU](../linuxcpu/run.blood).
-The CPU implements EL0. It does not boot a privileged ARM kernel image.
+The console has two ways to run Linux. When the [ARM64 board](../fullsystem/README.md)
+is built, it is the default. Blood executes an upstream Linux 6.12 ARM64
+kernel and BusyBox at EL1 and EL0. Its WebAssembly module has zero imports.
+A [worker](site/board-worker.mjs) loads the Image, device tree and initramfs,
+relays PL011 bytes, and yields during guest idle. The guest has 128 MiB of
+volatile RAM, one CPU and no network. Use `poweroff -f` to shut it down.
 
-Linux, the terminal and the CPU run in the tab. The default BusyBox
-guest has one CPU and 256 MiB of RAM. Restarting it discards changes.
-Optional distribution images use 512 MiB and a persistent overlay.
+The other machines use unkernel's WebAssembly Linux 7.3.8+ port. The
+[Blood CPU](../linuxcpu/run.blood) executes all AArch64 userspace code
+including init, BusyBox and dynamically linked programs. No browser
+machine has a kwemu fallback.
 
 ## Run
 
 Use the [root toolchain](../README.md#quick-start) with Blood 0.0.19,
 Clang, wasm-ld and ld.lld 21, Node 24, npm and a Chromium browser with
-WebAssembly JSPI. Run from the repository root.
+WebAssembly JSPI for the unkernel machines. Run from the repository root.
+See [board prerequisites](../fullsystem/README.md) for the kernel build.
 
 ```sh
 npm --prefix browser ci --ignore-scripts
+fullsystem/build.sh
+node fullsystem/test.mjs
+npm --prefix browser run build:board
 npm --prefix browser run build
 npm --prefix browser test
 npm --prefix browser start
 ```
 
-Open [the console](http://localhost:4179/) and wait for `base ~ #`. The
-server binds to loopback. Set `PORT` to change the port. The build looks
+Open [the console](http://localhost:4179/) and wait for `blood-arm64 #`.
+The [standalone site](http://localhost:4179/board/) under `build/browser/board/`
+only needs static HTTP hosting with module MIME types. Its payload contains
+the terminal, board, guest boot files, kernel configuration and notices. No
+SDK or unkernel Wasm binary is loaded. Refresh this directory with
+`npm --prefix browser run build:board` after rebuilding board assets.
+Before redistributing the kernel or BusyBox, review the notices and
+corresponding source requirements.
+
+Skip the three board commands for just the unkernel machines. The
+[BusyBox machine](http://localhost:4179/?distro=base) has 256 MiB of RAM
+and a `base ~ #` prompt. The server binds to loopback. Set `PORT` to change the port. The build looks
 for the compiler in `.toolchain` and on `PATH`. Rebuild after changing the
 interpreter, adapter or UI.
 
@@ -35,7 +51,7 @@ echo browser-ok > /tmp/roundtrip
 cat /tmp/roundtrip
 ```
 
-The pinned image reports `Linux 7.3.8+ aarch64`. The pipeline prints 55.
+The pipeline prints 55.
 Use **Power off** to halt the guest and **Restart** to boot a fresh one.
 
 ## Distributions, storage and networking
@@ -71,7 +87,27 @@ redirects, guest TLS and inbound connections are unavailable. Some package
 manager defaults require protocols outside these routes. Use `?net=0` or
 append `&net=0` to disable the network.
 
-## What runs in the tab
+## Two CPUs and snapshot restore
+
+```sh
+npm --prefix browser run build:multicore
+npm --prefix browser run test:multicore
+```
+
+Open [BusyBox with two CPUs](http://localhost:4179/?distro=smp) and run
+`cat /sys/devices/system/cpu/online`. Linux reports `0-1`. Set a shell
+variable or create a file under `/tmp`. Click **Save snapshot**, change
+the variable or remove the file, then power off and click **Resume snapshot**.
+The shell and memory resume in a new pair of workers. Instruction counters
+restart. Console scrollback stays with the old terminal.
+
+One saved image lives in Cache Storage for the current origin. A new save
+overwrites it and clearing site data removes it. Snapshots can contain
+secrets. Use only a trusted origin. The exact kernel and Blood binaries
+must match. See the [SMP guide](../multicore/README.md) for concurrency
+limits. This machine has no external disk or network.
+
+## Inside the single-CPU unkernel build
 
 - [The build](build.mjs) pins the kernel and SDK by SHA-256 from
   `unkernel@0.3.0-261211-8c60aa6`. [The kernel adapter](kernel.mjs) replaces

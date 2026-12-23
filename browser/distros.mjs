@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, rename, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fetchDistro } from "unkernel/node";
 
 // Image IDs, lengths and digests from the SDK release pinned in package-lock.
 export const images = {
@@ -28,6 +27,7 @@ export async function verifiedImages() {
   return available;
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const { fetchDistro } = await import("unkernel/node");
   await mkdir(dir, { recursive: true });
   for (const [name, image] of Object.entries(images)) {
     const file = await fetchDistro(name);

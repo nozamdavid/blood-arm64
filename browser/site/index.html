@@ -24,14 +24,16 @@
       <button data-command="free -m">Memory</button>
       <button id="net-test" data-command="wget -qO- http://vm.local/">Network</button>
       <button data-command="ls -la /">Files</button>
-      <button data-command="poweroff">Power off</button>
+      <button id="save" hidden disabled>Save snapshot</button>
+      <button id="restore" hidden disabled>Resume snapshot</button>
+      <button id="halt" data-command="poweroff">Power off</button>
     </div>
   </main>
   <footer>
     <span><b>Blood ARM64</b></span>
-    <span><output id="blood">0</output> instructions</span>
+    <span><output id="blood">0</output> <span id="units">instructions</span></span>
     <span><output id="syscalls">0</output> syscalls</span>
-    <span><output id="faults">0</output> page faults</span>
+    <span><output id="faults">0</output> <span id="events">page faults</span></span>
     <span id="config"></span>
   </footer>
   <div id="warning" role="alert" hidden></div>
